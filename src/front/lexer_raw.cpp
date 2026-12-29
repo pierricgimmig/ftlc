@@ -549,7 +549,7 @@ struct RawLexer {
     bool bad_suffix = false;
     char no_digits = 0;
     char odd_suffix = 0;
-    bool spellings = lex_options.spellings;
+    bool spellings = lex_spellings();
     bool cxx = lex_options.cxx;
     char bad_digit = 0;
     bool needs_splice = false;
@@ -1335,10 +1335,11 @@ struct RawLexer {
     }
 
     bool program_file_include(Token t, bool next) {
-        if (!lex_options.files) return false;
+        const ProgramFiles* files = lex_files();
+        if (!files) return false;
         u32 line = t.line + (chunk ? chunk->line0 : 0);
-        i32 f = lex_options.files->target(line);
-        if (f == ProgramFiles::Builtin || (f == ProgramFiles::Unseen && line < lex_options.files->first_line[0]))
+        i32 f = files->target(line);
+        if (f == ProgramFiles::Builtin || (f == ProgramFiles::Unseen && line < files->first_line[0]))
             return false;
         while (p < end && (*p == ' ' || *p == '\t')) ++p;
         bool angle = *p == '<';

@@ -959,6 +959,7 @@ static usize lint_name_tok(const Vec<Token>& toks, usize lo, usize hi, const Fun
 }
 
 Parser::DeclToks Parser::decl_toks(const Func* f) {
+    pipe_check("a search of the whole program for a declaration");
     DeclToks d;
     usize nt = lint_name_tok(toks_, user_start_, min(prog_end_, toks_.size()), f);
     if (!nt) return d;
@@ -1121,6 +1122,7 @@ struct CmpHit {
 
 void Parser::lint_bad_comparators() {
     if (!warn_on(Warn::BadComparator) || user_start_ >= toks_.size() || !(prog_.cxx || unit_langs_)) return;
+    pipe_check("a scan of the whole program for comparators");
     usize end = min(prog_end_, toks_.size());
     auto params_of = [&](usize lp, usize* rp) {
         Vec<u32> names;

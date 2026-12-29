@@ -7,6 +7,7 @@
 #include "front/hooks.h"
 #include "front/conversion_sequence.h"
 #include "front/parser.h"
+#include "front/pipeline.h"
 #include "front/intarith.h"
 #include "front/ldouble.h"
 #include "front/unsupported.h"
@@ -600,7 +601,12 @@ class Parser : TokenCursor, ParseState, SoftState {
                 return !every_word && (has_exc_ || !exc_words)
                     && (contract_words_ || !(words & LexResult::WordContract));
             };
-            for (usize i = settled() ? toks_.size() : user_start; i < toks_.size(); ++i) {
+            // The pipelined front end: the units say whether one of them throws or catches, and the raw text
+            // whether there is a contract word; it is not taken where the scan below would do more than set
+            // these two (front/pipeline.cpp).
+            if (lx.pipe && pipeline_has_exc(lx)) has_exc_ = true;
+            if (lx.pipe && pipeline_contract_words(lx)) contract_words_ = true;
+            for (usize i = lx.pipe || settled() ? toks_.size() : user_start; i < toks_.size(); ++i) {
                 if (toks_[i].kind != Tok::Ident) continue;
                 if (toks_[i].sym == S_throw || toks_[i].sym == S_try
                     || (lib_words && !has_exc_ && exc_library_word(toks_[i].sym)))
@@ -660,6 +666,10 @@ class Parser : TokenCursor, ParseState, SoftState {
             Token past_end = toks_.back();
             if (exchange(past_end.kind, Tok::Eof) != Tok::Eof) toks_.push_back(past_end);
             toks_.push_back(past_end);
+        }
+        if (lx.pipe) {
+            pipe_ask_ = user_start_;
+            pipeline_on_whole(lx, {[](void* self, usize end) { static_cast<Parser*>(self)->program_whole(end); }, this});
         }
         if (!cxx || unit_langs_) c_names();
         for (i32& o : hook_off_) o = -1;
@@ -2087,6 +2097,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool suggest_include(StringView name);
     void check_std_prefix(usize at);
     u8 scan_std_usings();
+    void std_usings_whole();
     void member_access_hint(Expr* e, SrcLoc loc, bool arrow);
     void maybe_check_std_prefix();
     u8 std_prefix_state_ = 0;
@@ -2151,6 +2162,23 @@ class Parser : TokenCursor, ParseState, SoftState {
     void check_template_names();
     Vec<Pair<usize, Type*>> tmpl_at_;
     usize prog_end_ = 0;
+    // The pipelined front end (front/pipeline.h). The user's tokens come in unit by unit below prog_end_, which
+    // is the end of the room kept for them until the last unit is in; the parser asks for the units it needs
+    // when it reaches pipe_ask_.
+    usize pipe_ask_ = SIZE_MAX;
+    [[gnu::noinline]] bool pipe_wait() {
+        pipe_ask_ = pipeline_need(lx_, pos_);
+        peek_lim_ = 0;
+        return true;
+    }
+    void program_whole(usize end) {
+        Token past_end = toks_[end - 1];
+        toks_[end] = past_end, toks_[prog_end_] = past_end;
+        prog_end_ = end, pipe_ask_ = SIZE_MAX, peek_lim_ = 0;
+        if (lx_.restrict_forms) param_rare_ |= param_restrict_forms;
+        tu_main_lines_ = parse_setup.main_lines;
+        std_usings_whole();
+    }
     void shift_token_tables(usize after, isize by) {
         for (LexResult::AttrRec& r : lx_.attrs) r.at = u32(r.at + (r.at > after ? by : 0));
         for (LexResult::HostAttr& h : lx_.host_attrs) h.at = u32(h.at + (h.at > after ? by : 0));

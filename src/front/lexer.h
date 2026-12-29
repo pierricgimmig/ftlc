@@ -204,6 +204,8 @@ inline usize bracket_open(const Token* t, usize k, usize lo = 0) {
 }
 
 struct LexResult {
+    // Set while the pipelined front end brings the user's tokens in unit by unit (front/pipeline.h).
+    struct Pipeline* pipe = nullptr;
     Vec<Token> tokens;
     Vec<String> strings;
     UnorderedMap<u64, String> asm_regs;
@@ -367,6 +369,19 @@ struct LexOptions {
     u8 contracts = 0;
 };
 extern LexOptions lex_options;
+// Three of the options differ between a thread that lexes and one that parses. The pipeline's helper thread
+// lexes while the main thread parses, so it reads its own.
+struct LexThread {
+    bool spellings = false;
+    const Vec<LineMapEntry>* line_map = nullptr;
+    struct ProgramFiles* files = nullptr;
+};
+extern thread_local LexThread* lex_thread;
+inline bool lex_spellings() { return lex_thread ? lex_thread->spellings : lex_options.spellings; }
+inline const Vec<LineMapEntry>* lex_line_map() { return lex_thread ? lex_thread->line_map : lex_options.line_map; }
+inline struct ProgramFiles* lex_files() { return lex_thread ? lex_thread->files : lex_options.files; }
+// This thread's `files`, to set aside while it lexes a text that is not one of the program's files.
+inline struct ProgramFiles*& lex_files_slot() { return lex_thread ? lex_thread->files : lex_options.files; }
 #if defined(__linux__) || defined(__APPLE__)
 constexpr usize template_token_room = usize{1} << 25;
 #else

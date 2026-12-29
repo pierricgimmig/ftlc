@@ -8,7 +8,7 @@ namespace Ftl {
 Program Parser::run() {
     if (has_exc_) init_exceptions();
     install_diag_context();
-    while (peek().kind != Tok::Eof) {
+    while ((pos_ < pipe_ask_ || pipe_wait()) && peek().kind != Tok::Eof) {
         if (tu_main_lines_) {
             if (peek().kind == Tok::Ident && peek().sym == sym_tu_end_) {
                 next();
@@ -270,6 +270,33 @@ bool Parser::asm_impossible_now(Expr* e) const {
         && !c_static_fns_.contains(fn_) && !fn_->declared_inline && !fn_->always_inline;
 }
 
+// The pass that takes the attributes out of a program's tokens (strip_attributes) reads ahead of where it
+// writes: to the end of a declaration, of a bracket, of the file. The pipelined front end (front/pipeline.cpp)
+// gives it the units one at a time, as the preprocessor makes them, so a look past the last token it has must
+// first ask for the next unit. strip_has(t, k) is `k < t.size()` as soon as every unit is in, and always when
+// the pass has the whole program from the start.
+struct StripFeed {
+    void (*more)(StripFeed&) = nullptr;                 // append the next unit's tokens, or set `ended`
+    void (*unit_end)(StripFeed&, usize end) = nullptr;  // the pass has written a unit: t[end - 1] is its end mark
+    void* self = nullptr;
+    bool ended = false;                                 // every unit is in: the last token is the end of file
+    usize last_begin = 0;                               // where the last unit's tokens begin, once `ended`
+    u32 sym_attr = 0, sym_attr2 = 0;
+};
+static thread_local StripFeed* strip_feed = nullptr;
+static void strip_file_end(const Vec<Token>& t, usize from, u32 sym_attr, u32 sym_attr2, bool fed);
+[[gnu::noinline]] static bool strip_more(const Vec<Token>& t, usize k) {
+    StripFeed& f = *strip_feed;
+    while (k >= t.size() && !f.ended) {
+        f.more(f);
+        if (f.ended) strip_file_end(t, f.last_begin, f.sym_attr, f.sym_attr2, true);
+    }
+    return k < t.size();
+}
+[[gnu::always_inline]] static inline bool strip_has(const Vec<Token>& t, usize k) {
+    return k < t.size() || (strip_feed && strip_more(t, k));
+}
+
 static u16 target_attrs(StringView s, u64& isa) {
     if (!target_attr_isa) return 0;
     u64 t = target_attr_isa(s);
@@ -289,7 +316,7 @@ static bool rewrite_vector_typedef(
            && t[td - 1].kind != Tok::LBrace && t[td - 1].kind != Tok::RBrace)
         --td;
     if (td == from || t[td - 1].kind != Tok::KwTypedef) return false;
-    bool name_follows = i + 1 < t.size() && t[i].kind == Tok::Ident && t[i + 1].kind == Tok::Semi;
+    bool name_follows = strip_has(t, i + 1) && t[i].kind == Tok::Ident && t[i + 1].kind == Tok::Semi;
     usize end = name_follows ? w : w - 1;
     if (end <= td || (!name_follows && t[w - 1].kind != Tok::Ident)) return false;
     Vec<Token> elem(t.begin() + td, t.begin() + end), out;
@@ -354,13 +381,13 @@ static Vec<Token> marker_call(Token at, u32 mark, const Vec<Token>& args, bool a
 static void place_vector_size(Vec<Token>& t, usize from, usize& w, usize i, Token at, const Vec<Token>& b, u32 mark) {
     Vec<Token> ins = marker_call(at, mark, b);
     static const u32 sym_attr = interner().intern("__attribute__");
-    while (i + 1 < t.size() && t[i].kind == Tok::Ident && t[i].sym == sym_attr && t[i + 1].kind == Tok::LParen) {
+    while (strip_has(t, i + 1) && t[i].kind == Tok::Ident && t[i].sym == sym_attr && t[i + 1].kind == Tok::LParen) {
         usize c = i + 1;
-        for (int d = 0; c < t.size() && (d += (t[c].kind == Tok::LParen) - (t[c].kind == Tok::RParen)) > 0;) ++c;
+        for (int d = 0; strip_has(t, c) && (d += (t[c].kind == Tok::LParen) - (t[c].kind == Tok::RParen)) > 0;) ++c;
         i = c + 1;
     }
     bool after_declarator = w > from && (t[w - 1].kind == Tok::Ident || t[w - 1].kind == Tok::RBrack)
-        && i < t.size()
+        && strip_has(t, i)
         && (t[i].kind == Tok::Semi || t[i].kind == Tok::Assign || t[i].kind == Tok::Comma || t[i].kind == Tok::RParen);
     usize k = w;
     if (after_declarator) {
@@ -397,11 +424,11 @@ template <class IsRestrict>
     while (k > from && (t[k - 1].kind == Tok::KwStatic || is_cv(t[k - 1]))) --k;
     if (k > from + 1 && t[k - 1].kind == Tok::LBrack && t[k - 2].kind == Tok::Ident)
         t[k - 2].suffix |= SufRestrictName, forms = true;
-    while (n < t.size() && (is_cv(t[n]) || is_restrict(t[n]))) ++n;
-    if (n + 1 < t.size() && t[n].kind == Tok::Ident
+    while (strip_has(t, n) && (is_cv(t[n]) || is_restrict(t[n]))) ++n;
+    if (strip_has(t, n + 1) && t[n].kind == Tok::Ident
         && (t[n + 1].kind == Tok::Comma || t[n + 1].kind == Tok::RParen || t[n + 1].kind == Tok::Assign
             || (t[n + 1].kind == Tok::Ident && (t[n + 1].sym == sym_attr || t[n + 1].sym == sym_attr2))
-            || (t[n + 1].kind == Tok::LBrack && n + 2 < t.size() && t[n + 2].kind == Tok::LBrack)))
+            || (t[n + 1].kind == Tok::LBrack && strip_has(t, n + 2) && t[n + 2].kind == Tok::LBrack)))
         t[n].suffix |= SufRestrictName, forms = true;
 }
 
@@ -409,16 +436,16 @@ static u64 nonnull_bits(const Vec<Token>& t, usize i, StringView n) {
     n = attr_plain_name(n);
     if (n == "returns_nonnull") return u64{1} << 63;
     if (n != "nonnull") return 0;
-    if (i + 1 >= t.size() || t[i + 1].kind != Tok::LParen) return ~(u64{1} << 63);
+    if (!strip_has(t, i + 1) || t[i + 1].kind != Tok::LParen) return ~(u64{1} << 63);
     u64 bits = 0;
-    for (usize j = i + 2; j < t.size() && t[j].kind != Tok::RParen && t[j].kind != Tok::Eof; ++j)
+    for (usize j = i + 2; strip_has(t, j) && t[j].kind != Tok::RParen && t[j].kind != Tok::Eof; ++j)
         if (t[j].kind == Tok::IntLit && t[j].ival >= 1 && t[j].ival <= 63) bits |= u64{1} << (t[j].ival - 1);
     return bits;
 }
 static constexpr StringView host_name_attrs[] = {"import_module", "import_name", "export_name"};
 static void host_name_attr(const LexResult& lx, usize i, StringView a, u32* host) {
     const Vec<Token>& t = lx.tokens;
-    if (i + 2 < t.size() && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::StrLit)
+    if (strip_has(t, i + 2) && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::StrLit)
         for (int k = 0; k < 3; ++k)
             if (a == host_name_attrs[k]) host[k] = interner().intern(lx.strings[t[i + 2].str]) + 1;
 }
@@ -630,6 +657,29 @@ static void drop_foreign_attributes(Vec<Token>& t, usize from, usize to, bool cx
     }
 }
 
+// An attribute that the end of the file cuts short. `fed`: the tokens from `from` on are the last unit alone
+// (see StripFeed); what the tokens before it would decide stops the pipelined run.
+static void strip_file_end(const Vec<Token>& t, usize from, u32 sym_attr, u32 sym_attr2, bool fed) {
+    if (fed) {
+        usize n = t.size();
+        if (n < from + 2) return;
+        if (n <= from + 3 && (t[n - 2].kind == Tok::RParen || t[n - 2].kind == Tok::RBrack))
+            pipe_stop("an attribute at the end of the file that begins in an earlier unit");
+    }
+    if (usize n = t.size(), k = n - 2; n > from + 3 && t[n - 1].kind == Tok::Eof
+        && (t[k].kind == Tok::RParen || (t[k].kind == Tok::RBrack && t[k - 1].kind == Tok::RBrack))) {
+        auto opens = [&](usize i) { return t[i].kind == Tok::LParen || t[i].kind == Tok::LBrack; };
+        auto closes = [&](usize i) { return t[i].kind == Tok::RParen || t[i].kind == Tok::RBrack; };
+        for (int d = 0; k > from && (d += closes(k) - opens(k)) != 0;) --k;
+        if (fed && k < from + 2) pipe_stop("an attribute at the end of the file that begins in an earlier unit");
+        auto attr_at = [&](usize i) { return t[i].kind == Tok::Ident && (t[i].sym == sym_attr || t[i].sym == sym_attr2); };
+        if ((t[k].kind == Tok::LBrack && t[k + 1].kind == Tok::LBrack) || attr_at(k - 1))
+            error(t[n - 1].loc(), "expected a declaration after the attribute, but found the end of the file");
+        else if (k > from + 1 && t[k - 1].kind == Tok::LParen && attr_at(k - 2))
+            error(t[n - 1].loc(), "expected ')' to close the attribute, but found the end of the file");
+    }
+}
+
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     Vec<Token>& t = lx.tokens;
     strip_recs = &lx.attrs;
@@ -659,17 +709,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     u32 sym_alignas_kw = cxx ? sym_alignas : sym_alignas2;
     u32 sym_may_alias = interner().intern("may_alias"), sym_may_alias2 = interner().intern("__may_alias__");
     auto is_may_alias = [&](u32 sym) { return sym == sym_may_alias || sym == sym_may_alias2; };
-    if (usize n = t.size(), k = n - 2; n > from + 3 && t[n - 1].kind == Tok::Eof
-        && (t[k].kind == Tok::RParen || (t[k].kind == Tok::RBrack && t[k - 1].kind == Tok::RBrack))) {
-        auto opens = [&](usize i) { return t[i].kind == Tok::LParen || t[i].kind == Tok::LBrack; };
-        auto closes = [&](usize i) { return t[i].kind == Tok::RParen || t[i].kind == Tok::RBrack; };
-        for (int d = 0; k > from && (d += closes(k) - opens(k)) != 0;) --k;
-        auto attr_at = [&](usize i) { return t[i].kind == Tok::Ident && (t[i].sym == sym_attr || t[i].sym == sym_attr2); };
-        if ((t[k].kind == Tok::LBrack && t[k + 1].kind == Tok::LBrack) || attr_at(k - 1))
-            error(t[n - 1].loc(), "expected a declaration after the attribute, but found the end of the file");
-        else if (k > from + 1 && t[k - 1].kind == Tok::LParen && attr_at(k - 2))
-            error(t[n - 1].loc(), "expected ')' to close the attribute, but found the end of the file");
-    }
+    if (strip_feed) strip_feed->sym_attr = sym_attr, strip_feed->sym_attr2 = sym_attr2;
+    else strip_file_end(t, from, sym_attr, sym_attr2, false);
     usize w = from;
     Vec<Token> align_mark;
     bool alias_mark = false;
@@ -682,14 +723,22 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         if (sym >= special.size()) special.resize(sym + 1, 0);
         special[sym] = 1;
     }
+    // Fed unit by unit, the pass stops at each unit's end mark (below, where it copies a token that nothing
+    // above took) to say that the unit is written.
+    u32 fed_unit_end = 0;
+    if (strip_feed) {
+        fed_unit_end = interner().intern("__ftl_tu_end");
+        if (fed_unit_end >= special.size()) special.resize(fed_unit_end + 1, 0);
+        special[fed_unit_end] = 1;
+    }
     u32 sym_ft = interner().intern("fallthrough"), sym_ft2 = interner().intern("__fallthrough__");
     auto mark_fallthrough = [&](usize a, usize b) {
-        if (b < t.size() && t[b].kind == Tok::Semi)
+        if (strip_has(t, b) && t[b].kind == Tok::Semi)
             for (usize k = a, d = 0; k < b; d += nesting(t[k++].kind))
                 if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_ft || t[k].sym == sym_ft2)) t[b].suffix |= SufFallthrough;
     };
     auto mark_musttail = [&](usize a, usize b) {
-        if (b >= t.size() || t[b].kind != Tok::KwReturn) return;
+        if (!strip_has(t, b) || t[b].kind != Tok::KwReturn) return;
         u32 sym_mt = interner().intern("musttail"), sym_mt2 = interner().intern("__musttail__");
         for (usize k = a, d = 0; k < b; d += nesting(t[k++].kind))
             if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_mt || t[k].sym == sym_mt2)) {
@@ -732,7 +781,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         if (!leads_decl() && (t[w - 1].kind != Tok::Colon || w < from + 2 || t[w - 2].kind != Tok::Ident
                 || !(t[w - 2].sym == S_public || t[w - 2].sym == S_private || t[w - 2].sym == S_protected)))
             return false;
-        for (usize k = first; k < t.size() && t[k].kind != Tok::Eof; ++k) {
+        for (usize k = first; strip_has(t, k) && t[k].kind != Tok::Eof; ++k) {
             Tok kd = t[k].kind;
             if (kd == Tok::LParen || (kd == Tok::Ident && t[k].sym == S_operator)) return false;
             if (kd == Tok::Semi) return k > first;
@@ -748,7 +797,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             else if (d == 0 && (kd == Tok::Semi || kd == Tok::LBrace || kd == Tok::RBrace || kd == Tok::Colon)) break;
             else if (d == 0 && kd == Tok::Comma) return true;
         }
-        for (usize k = after, d = 0; k < t.size() && t[k].kind != Tok::Eof; ++k) {
+        for (usize k = after, d = 0; strip_has(t, k) && t[k].kind != Tok::Eof; ++k) {
             Tok kd = t[k].kind;
             if (kd == Tok::LParen || kd == Tok::LBrack || kd == Tok::LBrace) ++d;
             else if (kd == Tok::RParen || kd == Tok::RBrack || kd == Tok::RBrace) {
@@ -871,7 +920,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     };
     auto paren_arg = [&](usize& j) {
         Vec<Token> a;
-        for (int e = 1; ++j < t.size() && t[j].kind != Tok::Eof;) {
+        for (int e = 1; strip_has(t, ++j) && t[j].kind != Tok::Eof;) {
             if (t[j].kind == Tok::LParen) ++e;
             if (t[j].kind == Tok::RParen && --e == 0) break;
             a.push_back(t[j]);
@@ -904,7 +953,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     };
     Vec<Token> kept;
     auto flush_kept = [&](usize i, bool now) -> usize {
-        if (!now && i + 1 < t.size()
+        if (!now && strip_has(t, i + 1)
             && (t[i].kind == Tok::LBrack
                     ? t[i + 1].kind == Tok::LBrack
                     : t[i].kind == Tok::Ident && (t[i].sym == sym_alignas || t[i].sym == sym_alignas2)))
@@ -922,7 +971,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     bool marked = lx.marks.covers(from, t.size());
     const usize marks_from = lx.marks.begin, unit_size = t.size() - from;
     const u32 *mark = lx.marks.at.data(), *mark_end = mark + lx.marks.at.size();
-    for (usize i = from; i < t.size();) {
+    for (usize i = from; strip_has(t, i);) {
         usize stop = t.size();
         if (!lx.pragma_targets.empty()) [[unlikely]] {
             enter_regions(i);
@@ -950,10 +999,13 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             }
             if (w != s) std::memmove(&t[w], &t[s], (i - s) * sizeof(Token));
             w += i - s;
-            if (i >= n) break;
+            if (i >= n) {
+                if (strip_feed) continue;
+                break;
+            }
             if (i == stop) continue;
         }
-        if (t[i].kind == Tok::Ident && t[i].sym == S_operator && i + 1 < t.size() && t[i + 1].kind == Tok::Ident)
+        if (t[i].kind == Tok::Ident && t[i].sym == S_operator && strip_has(t, i + 1) && t[i + 1].kind == Tok::Ident)
             lx.alloc_op |= t[i + 1].sym == S_new || t[i + 1].sym == S_delete;
         if ((!align_mark.empty() || packed_mark.sym)
             && (t[i].kind == Tok::LBrace || t[i].kind == Tok::Semi || (alias_mark && t[i].kind == Tok::Assign))) {
@@ -976,10 +1028,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         if (t[i].kind == Tok::Ident
             && (t[i].sym == sym_attr || t[i].sym == sym_attr2
                 || (cxx && (t[i].sym == sym_alignas || t[i].sym == sym_alignas2)))
-            && i + 1 < t.size() && t[i + 1].kind == Tok::LParen) {
+            && strip_has(t, i + 1) && t[i + 1].kind == Tok::LParen) {
             Token at = t[i];
             usize c = i + 1;
-            for (int d = 0; c < t.size() && (d += (t[c].kind == Tok::LParen) - (t[c].kind == Tok::RParen)) > 0;) ++c;
+            for (int d = 0; strip_has(t, c) && (d += (t[c].kind == Tok::LParen) - (t[c].kind == Tok::RParen)) > 0;) ++c;
             mark_fallthrough(i + 3, c + 1);
             mark_musttail(i + 3, c + 1);
             if (cxx && (at.sym == sym_alignas || at.sym == sym_alignas2)) {
@@ -1006,7 +1058,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 t[w++] = t[i++];
                 continue;
             }
-            if (i + 3 < t.size() && (t[i + 2].kind != Tok::LParen || t[i + 3].kind == Tok::LParen))
+            if (strip_has(t, i + 3) && (t[i + 2].kind != Tok::LParen || t[i + 3].kind == Tok::LParen))
                 error(t[i + 2].loc(), "expected '__attribute__((name, ...))': two parentheses around the attribute list");
             bool packed = false, aligned = false;
             u16 fattrs = 0;
@@ -1034,7 +1086,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     fattrs |= FnAttr::AlwaysInline;
                 else if (t[i].kind == Tok::Ident && (t[i].sym == sym_aligned || t[i].sym == sym_aligned2) && d == 2) {
                     aligned = true, aligned_after_vsize = !vsize.empty();
-                    if (i + 1 < t.size() && t[i + 1].kind == Tok::LParen) {
+                    if (strip_has(t, i + 1) && t[i + 1].kind == Tok::LParen) {
                         usize j = i + 1;
                         align_arg = paren_arg(j);
                         i = j;
@@ -1044,24 +1096,24 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                                || t[i].sym == sym_dtor2)) {
                     u32& pr = init_fn[t[i].sym == sym_ctor || t[i].sym == sym_ctor2 ? 0 : 1];
                     pr = 65536;
-                    if (i + 3 < t.size() && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::IntLit
+                    if (strip_has(t, i + 3) && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::IntLit
                         && t[i + 3].kind == Tok::RParen && t[i + 2].ival >= 0 && t[i + 2].ival <= 65535)
                         pr = u32(t[i + 2].ival), i += 3;
                 } else if (t[i].kind == Tok::Ident && (t[i].sym == sym_cleanup || t[i].sym == sym_cleanup2) && d == 2
-                           && i + 3 < t.size() && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::Ident
+                           && strip_has(t, i + 3) && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::Ident
                            && t[i + 3].kind == Tok::RParen) {
                     cleanup_fn = {t[i + 2]};
                     i += 3;
                 } else if (t[i].kind == Tok::Ident && d == 2 && attr_plain_name(interner().name(t[i].sym)) == "target"
-                           && i + 2 < t.size() && t[i + 2].kind == Tok::StrLit) {
+                           && strip_has(t, i + 2) && t[i + 2].kind == Tok::StrLit) {
                     const String& s = lx.strings[t[i + 2].str];
                     fattrs |= target_attrs(s, target_isa);
                 } else if (t[i].kind == Tok::Ident && d == 2 && (t[i].sym == sym_vsize || t[i].sym == sym_vsize2)
-                           && i + 1 < t.size() && t[i + 1].kind == Tok::LParen) {
+                           && strip_has(t, i + 1) && t[i + 1].kind == Tok::LParen) {
                     usize j = i + 1;
                     vsize = paren_arg(j);
                     i = j;
-                } else if (d == 2 && t[i].kind == Tok::Ident && i + 3 < t.size() && t[i + 1].kind == Tok::LParen
+                } else if (d == 2 && t[i].kind == Tok::Ident && strip_has(t, i + 3) && t[i + 1].kind == Tok::LParen
                            && t[i + 2].kind == Tok::Ident && t[i + 3].kind == Tok::RParen
                            && (interner().name(t[i].sym) == "mode" || interner().name(t[i].sym) == "__mode__")) {
                     mode_bytes = gnu_mode_bytes(t[i + 2]);
@@ -1075,17 +1127,17 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     if (a == "scalar_storage_order") fatal_unsupported(t[i].loc(), Unsupported::scalar_storage_order);
                     if (a == "strub") fatal_unsupported(t[i].loc(), Unsupported::strub);
                     if (a == "ext_vector_type") fatal_unsupported(t[i].loc(), Unsupported::ext_vector_type);
-                    if (i + 2 < t.size() && t[i + 2].kind == Tok::StrLit && (a == "alias" || a == "section"))
+                    if (strip_has(t, i + 2) && t[i + 2].kind == Tok::StrLit && (a == "alias" || a == "section"))
                         (a == "alias" ? alias_of : section) = interner().intern(lx.strings[t[i + 2].str]) + 1;
                     if constexpr (target_has_host_names) host_name_attr(lx, i, a, host);
-                    if (a == "init_priority" && i + 3 < t.size()
+                    if (a == "init_priority" && strip_has(t, i + 3)
                         && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::IntLit && t[i + 3].kind == Tok::RParen) {
                         check_init_priority(t[i + 2]);
                         init_prio = u32(t[i + 2].ival);
                     }
                     fattrs |= fn_attr_bit(a);
                     if (is_noreturn_attr(a)) fattrs |= FnAttr::NoReturn;
-                    if (a == "format" && i + 6 < t.size() && t[i + 1].kind == Tok::LParen
+                    if (a == "format" && strip_has(t, i + 6) && t[i + 1].kind == Tok::LParen
                         && t[i + 2].kind == Tok::Ident && t[i + 4].kind == Tok::IntLit
                         && t[i + 6].kind == Tok::IntLit) {
                         StringView k = interner().name(t[i + 2].sym);
@@ -1101,7 +1153,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     lx.may_alias |= is_may_alias(t[i].sym);
                 }
                 ++i;
-            } while (i < t.size() && t[i].kind != Tok::Eof && (d > 0 || t[i - 1].kind != Tok::RParen));
+            } while (strip_has(t, i) && t[i].kind != Tok::Eof && (d > 0 || t[i - 1].kind != Tok::RParen));
             bool class_head = is_class_head();
             LexResult::AttrRec rec{.fn = fattrs,
                                    .init_prio = init_prio, .alias = alias_of, .section = section, .format = format,
@@ -1124,7 +1176,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     && t[w - 1].kind != Tok::RBrack ? after_width() : 0;
             if (packed && !class_head && w > from
                 && (t[w - 1].kind == Tok::Ident || t[w - 1].kind == Tok::RBrack || width_colon)) {
-                bool one = i >= t.size() || t[i].kind != Tok::Comma;
+                bool one = !strip_has(t, i) || t[i].kind != Tok::Comma;
                 for (usize k = width_colon ? width_colon : w, d = 0; one && k > from; --k) {
                     Tok kd = t[k - 1].kind;
                     if (kd == Tok::RParen || kd == Tok::RBrack) ++d;
@@ -1168,7 +1220,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 insert_alignas(t, from, w, at, interner().intern("__ftl_mode"), {n}, prefix, true);
             }
             if (!vsize.empty() && cxx && w >= from + 2 && t[w - 2].kind == Tok::KwUsing && t[w - 1].kind == Tok::Ident
-                && i < t.size() && t[i].kind == Tok::Assign) {
+                && strip_has(t, i) && t[i].kind == Tok::Assign) {
                 t[w++] = t[i++];
                 if (alias_mark && aligned_after_vsize) {
                     if (w + align_mark.size() > i) {
@@ -1180,7 +1232,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     alias_mark = false;
                 }
                 place_vector_size(t, from, w, i, at, vsize, sym_gvec_mark);
-            } else if (usize u = !vsize.empty() && cxx && !aligned && i < t.size() && t[i].kind == Tok::Semi
+            } else if (usize u = !vsize.empty() && cxx && !aligned && strip_has(t, i) && t[i].kind == Tok::Semi
                                      ? alias_value_start(t, from, w) : 0) {
                 insert_tokens(t, u, w, marker_call(at, sym_gvec_mark, vsize));
             } else if (!vsize.empty() && !rewrite_vector_typedef(t, from, w, i, at, vsize, cxx)) {
@@ -1197,11 +1249,11 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             continue;
         }
         if (t[i].kind == Tok::Ident && (t[i].sym == sym_asm || t[i].sym == sym_asm2 || t[i].sym == sym_asm3)
-            && w > from && i + 3 < t.size() && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::StrLit) {
+            && w > from && strip_has(t, i + 3) && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::StrLit) {
             usize j = i + 2;
             String label;
-            while (j < t.size() && t[j].kind == Tok::StrLit) label += lx.strings[t[j++].str];
-            bool is_label = j < t.size() && t[j].kind == Tok::RParen;
+            while (strip_has(t, j) && t[j].kind == Tok::StrLit) label += lx.strings[t[j++].str];
+            bool is_label = strip_has(t, j) && t[j].kind == Tok::RParen;
             const Token& prev = t[w - 1];
             usize open = from;
             if (is_label && prev.kind == Tok::RParen) {
@@ -1253,7 +1305,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     return x.kind == Tok::Ident
                         && (x.sym == sym_restrict || x.sym == sym_restrict2 || x.sym == sym_restrict3);
                 };
-                if (t[w - 1].kind == Tok::Star && i + 2 < t.size() && t[i + 1].kind == Tok::Ident
+                if (t[w - 1].kind == Tok::Star && strip_has(t, i + 2) && t[i + 1].kind == Tok::Ident
                     && !is_restrict(t[i + 1]) && (t[i + 2].kind == Tok::Comma || t[i + 2].kind == Tok::RParen))
                     t[i + 1].suffix |= SufRestrictName;
                 else
@@ -1262,15 +1314,15 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             ++i;
             continue;
         }
-        if (t[i].kind == Tok::LBrack && i + 1 < t.size() && t[i + 1].kind == Tok::LBrack) {
+        if (t[i].kind == Tok::LBrack && strip_has(t, i + 1) && t[i + 1].kind == Tok::LBrack) {
             usize j = i + 2;
             int d = 0;
-            while (j + 1 < t.size() && !(d == 0 && t[j].kind == Tok::RBrack && t[j + 1].kind == Tok::RBrack)) {
+            while (strip_has(t, j + 1) && !(d == 0 && t[j].kind == Tok::RBrack && t[j + 1].kind == Tok::RBrack)) {
                 if (t[j].kind == Tok::LBrack || t[j].kind == Tok::LParen) ++d;
                 else if (t[j].kind == Tok::RBrack || t[j].kind == Tok::RParen) --d;
                 ++j;
             }
-            if (j + 1 < t.size() && cxx && has_plugin_attribute(t, i + 2, j)) {
+            if (strip_has(t, j + 1) && cxx && has_plugin_attribute(t, i + 2, j)) {
                 lx.plugin_attr_lists = true;
                 marked = false;
                 usize rest = split_plugin_attributes(t, i, j, kept);
@@ -1278,8 +1330,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 if (!rest) i += flush_kept(i, false);
                 continue;
             }
-            if (j + 1 < t.size() && cxx && warn_on(Warn::Attributes)) unknown_attribute_namespaces(t, i + 2, j);
-            if (j + 1 < t.size()) {
+            if (strip_has(t, j + 1) && cxx && warn_on(Warn::Attributes)) unknown_attribute_namespaces(t, i + 2, j);
+            if (strip_has(t, j + 1)) {
                 if (Token& c = t[i + 2]; c.kind == Tok::Ident && t[i + 3 + (t[i + 3].kind == Tok::Ident)].kind == Tok::Colon)
                     if (StringView a = attr_plain_name(interner().name(c.sym)); c.sym == S_pre || c.sym == S_post || a == "assert")
                         fatal(c.loc(), "'[[{}: ...]]' is not a C++ contract: write '{}(...)'", String(a), a == "assert" ? "contract_assert" : String(a));
@@ -1291,7 +1343,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_vsize || t[k].sym == sym_vsize2)
                         && t[k + 1].kind == Tok::LParen)
                         vs = k;
-                if (vs && j + 2 < t.size() && t[j + 2].kind == Tok::Assign) {
+                if (vs && strip_has(t, j + 2) && t[j + 2].kind == Tok::Assign) {
                     Vec<Token> out{t[j + 2]};
                     for (usize k = vs + 1; k + 1 < j; ++k)
                         if (t[k].kind == Tok::Ident && (t[k].sym == sym_aligned || t[k].sym == sym_aligned2)
@@ -1444,7 +1496,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     Token m = t[i];
                     m.kind = Tok::Ident;
                     m.sym = sym_nua_mark;
-                    Tok after = j + 2 < t.size() ? t[j + 2].kind : Tok::Eof;
+                    Tok after = strip_has(t, j + 2) ? t[j + 2].kind : Tok::Eof;
                     if (w > from && t[w - 1].kind == Tok::Ident
                         && (after == Tok::Semi || after == Tok::Comma || after == Tok::Assign || after == Tok::LBrace)) {
                         usize k = w;
@@ -1469,10 +1521,15 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     lx.sections |= rec.section != 0;
                     if (host[0] || host[1] || host[2]) lx.host_attrs.push_back({rec.at, {host[0], host[1], host[2]}});
                 }
-                if (ls && i < t.size()) t[i].line_start = true;
+                if (ls && strip_has(t, i)) t[i].line_start = true;
                 if (!kept.empty()) i += flush_kept(i, false);
                 continue;
             }
+        }
+        if (fed_unit_end && t[i].kind == Tok::Ident && t[i].sym == fed_unit_end) [[unlikely]] {
+            t[w++] = t[i++];
+            strip_feed->unit_end(*strip_feed, w);
+            continue;
         }
         t[w++] = t[i++];
     }
@@ -1522,8 +1579,10 @@ bool Parser::read_reached(u32 read, bool exact) const {
         read_line_at_.clear();
         for (u32 l : after)
             if (l) read_line_at_[l] = 0;
-        for (usize i = tu_start_; i < prog_end_ && toks_[i].kind != Tok::Eof; ++i)
+        const usize scan_end = lx_.pipe ? min(prog_end_, pipeline_readable(lx_)) : prog_end_;
+        for (usize i = tu_start_; i < scan_end && toks_[i].kind != Tok::Eof; ++i)
             if (auto at = read_line_at_.find(toks_[i].line); at != read_line_at_.end()) at->second = i;
+        if (lx_.pipe) [[unlikely]] pipeline_lines_scanned(lx_, after.data(), after.size());
     }
     return pos_ > read_line_at_[line];
 }
@@ -1975,10 +2034,14 @@ void Parser::set_lang(bool cxx) {
 
 Program parse(LexResult& lx, usize user_start, bool cxx) {
     Types::init();
-    if (!lx.marks.covers(user_start, lx.tokens.size())) lx.marks.words = LexResult::WordsAll;
-    strip_attributes(lx, user_start, cxx);
-    if (lx.plugin_attr_lists) lx.marks.words = LexResult::WordsAll;
-    if (lx.plugin_attr_lists) plugin_attributes(lx, user_start);
+    // The pipelined front end takes the attributes out on its helper thread, unit by unit (front/pipeline.cpp).
+    if (lx.pipe) pipeline_parse_begins(lx);
+    else {
+        if (!lx.marks.covers(user_start, lx.tokens.size())) lx.marks.words = LexResult::WordsAll;
+        strip_attributes(lx, user_start, cxx);
+        if (lx.plugin_attr_lists) lx.marks.words = LexResult::WordsAll;
+        if (lx.plugin_attr_lists) plugin_attributes(lx, user_start);
+    }
     Program prog = skip_teardown ? (new Parser(lx, user_start, cxx))->run() : Parser(lx, user_start, cxx).run();
     diag_ctx = {};
     Types::struct_display = nullptr;

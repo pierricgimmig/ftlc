@@ -44,11 +44,13 @@ bool read_blocks(int fd, char* to, usize n) {
 
 String read_file(const char* path, StringView head = {}) {
     bool std_in = path[0] == '-' && !path[1];
+    if (!std_in) Ftl::pipeline_before_open(path);
     int fd = std_in ? 0 : open(path, O_RDONLY);
     if (fd < 0) Ftl::fatal("cannot open '%s': %s", path, std::strerror(errno));
     struct stat st;
     bool stat_ok = fstat(fd, &st) == 0;
     if (!std_in && stat_ok && S_ISDIR(st.st_mode)) Ftl::fatal("'%s' is a directory", path);
+    Ftl::pipeline_input(!std_in && stat_ok && S_ISREG(st.st_mode));
     String s;
     long start = std_in ? lseek(fd, 0, SEEK_CUR) : 0;
     long size = stat_ok && S_ISREG(st.st_mode) && start >= 0 ? st.st_size - start : -1;

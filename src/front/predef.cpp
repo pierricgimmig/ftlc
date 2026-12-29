@@ -104,6 +104,7 @@ static const Pair<const char*, long> cxx_feature_macros[] = {
     {"__cpp_lib_bind_back", 202202}, {"__cpp_lib_hypot", 201603},
     {"__cpp_lib_uncaught_exceptions", 201411}, {"__cpp_lib_formatters", 202302}, {"__cpp_lib_stdatomic_h", 202011}, {"__cpp_lib_ios_noreplace", 202207}};
 LexOptions lex_options;
+thread_local LexThread* lex_thread = nullptr;
 bool x87_long_double = false;
 bool c_before_c23 = false;
 i64 c_stdc_version = 202311;

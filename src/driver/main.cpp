@@ -1279,6 +1279,7 @@ Options parse_args(int argc, char** argv) {
         for (const String& w : no_effect) Ftl::diag_driver_message(false, w);
     }
     if (verbose && !getenv("FTLC_LINK_AGAIN")) {
+        Ftl::diag_wrote();
         print_version(o.inputs.empty() ? stdout : stderr);
         if (o.inputs.empty()) std::exit(0);
     }
@@ -3239,8 +3240,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     } line_marks_guard(&lx.line_marks);
     if (mixed && from_image) lex(src, lx, false, place_mixed_library, &mixed_lib);
     else lex(src, lx, false, from_image ? place_library_tokens : nullptr, &load);
-    if (lex_options.files) {
-        lex_options.files = nullptr;
+    // What the preprocessor read. The pipelined front end (front/pipeline.h) is still preprocessing here: it
+    // runs this once the whole program is in.
+    auto files_read = [&] {
         if (opt.deps || object) {
             for (u32 f : plan.pushed) {
                 deps.push_back(plan.paths[f]);
@@ -3248,7 +3250,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
             deps.insert(deps.end(), embed_deps.begin(), embed_deps.end());
         }
-        diag_set_line_order(&plan.order);
+    };
+    if (lex_options.files) {
+        lex_options.files = nullptr;
+        if (!lx.pipe) diag_set_line_order(&plan.order);
+        pipeline_after_lex(lx, [](void* f) { (*static_cast<decltype(files_read)*>(f))(); }, &files_read);
     }
     auto write_deps = [&](String rule, Vec<String> includes, StringView named) {
         String phony;
@@ -3695,7 +3701,7 @@ StringView uncached_variable() {
     static constexpr StringView same_output[] = {"FTLC_CACHE=", "FTLC_CACHE_DIR=", "FTLC_CACHE_SIZE=",
         "FTLC_CACHE_VERIFY=", "FTLC_NOCACHE=", "FTLC_JOBS=", "FTLC_UNIT_JOBS=", "FTLC_MIN_PARALLEL_WORK=",
         "FTLC_VERIFY_IR=", "FTLC_RUN_CACHE_MAX=", "FTLC_DIFF_TIMEOUT=", "FTLC_REQUIRE_LEVEL=",
-        "FTLC_LINK_AGAIN="};
+        "FTLC_LINK_AGAIN=", "FTLC_PIPELINE=", "FTLC_PIPELINE_LOG=", "FTLC_PIPELINE_TEST="};
     for (char** e = environ; *e; ++e) {
         StringView v(*e);
         if (v.starts_with("FTLC_") && none_of(same_output, [&](StringView a) { return v.starts_with(a); }))
@@ -4331,6 +4337,7 @@ extern "C" long __ftl_chunks_all;
 extern "C" __attribute__((weak)) long __ftl_vec_floor;
 #endif
 int main(int argc, char** argv) {
+    Ftl::pipeline_probe();
 #if defined(__ftl_windows__)
     static Vec<char*> words;
     for (int i = 0; i < argc; ++i) {
@@ -4351,6 +4358,8 @@ int main(int argc, char** argv) {
     words.push_back(nullptr), argv = words.data();
 #endif
     main_argc = argc, main_argv = argv;
+    Ftl::pipeline_remember_args(argv);
+    Ftl::pipeline_start = &Ftl::pipeline_begin;
 #if defined(__FTLC__)
 #if defined(__x86_64__) && defined(__linux__)
     if (argc < 0) __ftl_cpu_gate();

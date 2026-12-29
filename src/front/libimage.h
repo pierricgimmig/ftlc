@@ -62,6 +62,20 @@ bool library_image_may_name(const void* data, usize size, StringView name);
 bool library_image_current(const void* data, usize size);
 void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx);
 usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs);
+// The pipelined front end (front/pipeline.cpp). Before the whole program is in, the parser asks the library
+// without the marks that the names pasted in later units leave (reload_library_for_pasted_names). What it
+// asks and gets is noted here; when the program is whole the same is asked of the library as one thread would
+// have left it, and the answers must be the same.
+struct LibraryAsk {
+    u32 sym = 0;
+    bool keys = false;
+    Vec<u32> got;
+};
+extern Vec<LibraryAsk>* library_asks;
+bool library_asks_same(LibraryLoad& f, LexResult& lx, const Vec<LibraryAsk>& asks);
+// reload_library_for_pasted_names's marking, with the names it reads ending at `syms_end`. False: it would
+// load more of the library.
+bool library_marks_pasted(LibraryLoad& f, LexResult& lx, const Token* user, usize n, u32 syms_end);
 bool library_left_out(const void* load, u32 sym);
 void library_demand_keys(void* load, Vec<u32>& out);
 usize library_mark_demand_keys(void* load, Vec<u8>& pend, usize size);

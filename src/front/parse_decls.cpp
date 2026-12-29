@@ -4400,7 +4400,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
                 v->restrict_ptr = pname && pt->is_ptr() && pt->base->kind != TypeKind::Func && pos_ > 0
                     && toks_[pos_ - 1].kind == Tok::Ident && toks_[pos_ - 1].sym == pname
                     && (toks_[pos_ - 1].suffix & SufRestrictName);
-                if (param_rare_) [[unlikely]]
+                if (param_rare_ || pipe_ask_ != SIZE_MAX) [[unlikely]]
                     rare_param(v, pt, pname, dflt);
                 if (explicit_this) explicit_this_ = v;
                 if (size_effects) param_size_effects_[v] = size_effects;
@@ -9024,8 +9024,10 @@ Expr* Parser::user_alloc(Type* t, const char* op, Vec<Expr*> args, SrcLoc loc, b
 
 void Parser::predeclare_alloc_ops() {
     if (alloc_scan_done_ || alloc_ops_ || !cxx() || in_runtime() || !fn_) return;
+    // The pipelined front end: the lexer's alloc_op and the scan below are of the whole program.
+    const usize scan_end = pipe_ask_ != SIZE_MAX ? pipeline_alloc_scan(lx_) : SIZE_MAX;
     alloc_scan_done_ = true;
-    if (!lx_.alloc_op && lx_.plugins_used.empty() && lx_.plugin_attrs.empty()) return;
+    if (scan_end == SIZE_MAX && !lx_.alloc_op && lx_.plugins_used.empty() && lx_.plugin_attrs.empty()) return;
     static const u32 sym_new = interner().intern("new"), sym_delete = interner().intern("delete");
     auto named_op = [&](usize k) {
         return toks_[k].kind == Tok::Ident && toks_[k].sym == S_operator && toks_[k + 1].kind == Tok::Ident
@@ -9035,7 +9037,7 @@ void Parser::predeclare_alloc_ops() {
     int d = 0, low = 0;
     int top = depth() == 0 ? 0 : -1;
     u32 linkage = 0;
-    for (usize k = pos_; toks_[k].kind != Tok::Eof; ++k) {
+    for (usize k = pos_; k < scan_end && toks_[k].kind != Tok::Eof; ++k) {
         Tok t = toks_[k].kind;
         if (t == Tok::LBrace) {
             if (toks_[k - 1].kind == Tok::StrLit && toks_[k - 2].kind == Tok::KwExtern) ++linkage;
@@ -9045,6 +9047,7 @@ void Parser::predeclare_alloc_ops() {
             else low = min(low, --d);
         }
         if (t != Tok::Ident || d > top || d != low || !named_op(k) || toks_[k - 1].kind == Tok::ColonColon) continue;
+        if (scan_end != SIZE_MAX) [[unlikely]] pipeline_alloc_found(lx_);
         usize j = k;
         while (toks_[j - 1].kind != Tok::Semi && toks_[j - 1].kind != Tok::RBrace && toks_[j - 1].kind != Tok::LBrace)
             --j;

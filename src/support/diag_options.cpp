@@ -175,7 +175,21 @@ void pragma_ops(SrcLoc at, StringView text) {
     }
 }
 }
+thread_local Vec<PipePragma>* pipe_pragmas = nullptr;
 void diag_pragma(SrcLoc at, StringView text, u32 rank) {
+    if (pipe_pragmas) [[unlikely]] {
+        // The helper thread only notes the pragma; the parsing thread applies it with the unit's other tables.
+        // One that turns a warning on changes what the parser looks for in every unit, the ones it has parsed too.
+        StringView t = text;
+        usize d = t.find("diagnostic");
+        if (d != StringView::npos) t.remove_prefix(d + 10);
+        while (!t.empty() && t[0] == ' ') t.remove_prefix(1);
+        if (!t.starts_with("push") && !t.starts_with("pop") && !t.starts_with("ignored"))
+            pipe_stop("a pragma that may turn a warning on");
+        if (t.starts_with("ignored") && t.find("-Werror=") != StringView::npos)
+            pipe_stop("a pragma that may turn a warning on");
+        return pipe_pragmas->push_back({at, String(text), rank});
+    }
     DiagState& d = diag_state();
     usize n = d.pragmas.size();
     pragma_ops(at, text);

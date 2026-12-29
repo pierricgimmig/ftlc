@@ -277,6 +277,8 @@ u32 digits(u32 n) {
 }
 
 const Vec<LineMapEntry>* line_map = nullptr;
+// The pipeline's helper thread maps lines with the map its preprocessor fills (front/pipeline.cpp).
+thread_local const Vec<LineMapEntry>* thread_line_map = nullptr;
 const char* input_path = "<input>";
 struct ForeignLine {
     String file;
@@ -293,7 +295,7 @@ void map_line(u32 line, const char** file, u32* out_line, bool presumed = true) 
         *out_line = foreign_lines[line - foreign_base].line;
         return;
     }
-    if (const LineMapEntry* best = line_map_find(line_map, line)) {
+    if (const LineMapEntry* best = line_map_find(thread_line_map ? thread_line_map : line_map, line)) {
         *file = best->file.c_str();
         *out_line = line - best->first + best->orig_line;
     }
@@ -850,6 +852,7 @@ void diag_driver_message(bool error, StringView text) {
         json_str(out, text);
         out += ",\"notes\":[],\"fixits\":[]}\n";
     } else out = String(error ? "ftlc: error: " : "ftlc: warning: ") + String(text) + "\n";
+    diag_wrote();
     std::fwrite(out.data(), 1, out.size(), stderr);
 }
 bool diag_json() { return diag_state().format == DiagFormat::Json; }

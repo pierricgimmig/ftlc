@@ -170,7 +170,7 @@ Macro* MacroTable::decode_text(u32 sym, const char* at) {
     rl.run();
     Macro m;
     usize k = 3;
-    static const u32 sym_va = static_name("__VA_ARGS__");
+    static thread_local const u32 sym_va = static_name("__VA_ARGS__");
     if (ln[8 + interner().name(sym).size()] == '(') {
         m.function_like = true;
         for (++k; v[k].kind != Tok::RParen; ++k)
@@ -1717,7 +1717,7 @@ struct Preprocessor {
     TokenSpan in;
     UnorderedMap<u32, u32> alt_spellings;
     u32 alt_token_spelling(u32 name, const Token& body) {
-        static const UnorderedSet<u32> names = [] {
+        static thread_local const UnorderedSet<u32> names = [] {
             UnorderedSet<u32> r;
             for (const char* n : {"and", "and_eq", "bitand", "bitor", "compl", "not", "not_eq", "or", "or_eq", "xor", "xor_eq"})
                 r.insert(interner().intern(n));
@@ -1767,7 +1767,7 @@ struct Preprocessor {
            BHasBuiltin };
     u32 builtin_syms[BHasBuiltin + 1];
     static i64 include_level(u32 at) {
-        const Vec<LineMapEntry>* map = lex_options.line_map;
+        const Vec<LineMapEntry>* map = lex_line_map();
         const char* df = diag_file();
         Vec<StringView> open;
         for (usize k = 0; map && k < map->size() && (*map)[k].first <= at; ++k) {
@@ -1806,7 +1806,7 @@ struct Preprocessor {
     };
     Vec<LineState> line_states;
     Vec<Pair<u32, Pair<bool, Macro>>> pushed_macros;
-    const Vec<LineMapEntry>* line_map() const { return trial ? &program_files->map : lex_options.line_map; }
+    const Vec<LineMapEntry>* line_map() const { return trial || piped ? &program_files->map : lex_options.line_map; }
     i64 logical_line(u32 line) const {
         const LineMapEntry* e = line_map_find(line_map(), line);
         return e ? i64(line) - e->first + e->orig_line : line;
@@ -1920,7 +1920,7 @@ struct Preprocessor {
         return v[binary];
     }
     const HeaderInt* limit(u32 sym) const {
-        static const u32 eval = static_name("FLT_EVAL_METHOD");
+        static thread_local const u32 eval = static_name("FLT_EVAL_METHOD");
         if (sym == eval && !lex_options.cxx && !std::ranges::contains(lx.includes, "float.h")) return nullptr;
         const HeaderInt* c = pp_limit(sym);
         if (!c) return c;
@@ -1956,7 +1956,7 @@ struct Preprocessor {
             : nullptr;
     }
     static bool is_predefined(u32 sym) {
-        static UnorderedSet<u32> set = [] {
+        static thread_local UnorderedSet<u32> set = [] {
             UnorderedSet<u32> r;
             for (auto& [n, _] : inttypes_macros()) r.insert(interner().intern(n));
             static const char* const names[] = {"__FTLC__", "__attribute__", "__attribute", "__extension__",
@@ -2001,11 +2001,11 @@ struct Preprocessor {
         macros[interner().intern(n)] = std::move(m);
     }
     void gnu_source(u32 name) {
-        static const u32 want = static_name("_GNU_SOURCE");
+        static thread_local const u32 want = static_name("_GNU_SOURCE");
         if (name == want) c_strerror_r();
     }
     void c_strerror_r() {
-        static const u32 gnu = interner().intern("_GNU_SOURCE");
+        static thread_local const u32 gnu = interner().intern("_GNU_SOURCE");
         if (lex_options.cxx) return;
         if (macros.contains(gnu) && std::ranges::contains(lx.includes, "string.h"))
             text_macros("strerror_r __ftl_strerror_gnu\n", true);
@@ -2013,7 +2013,7 @@ struct Preprocessor {
             text_macros("strerror_r __ftl_strerror_xsi\n", true);
     }
     void floatn_limits(u32 name) {
-        static const u32 want = static_name("__STDC_WANT_IEC_60559_TYPES_EXT__");
+        static thread_local const u32 want = static_name("__STDC_WANT_IEC_60559_TYPES_EXT__");
         if (name != want || lex_options.cxx || !std::ranges::contains(lx.includes, "float.h")) return;
         String text;
         static const char* const fields[][2] = {{"MANT_DIG", "MANT_DIG"}, {"DIG", "DIG"}, {"MIN_EXP", "MIN_EXP"},
@@ -2850,7 +2850,7 @@ struct Preprocessor {
                 raw.push_back(v);
                 continue;
             }
-            static const u32 sym_has_embed = static_name("__has_embed");
+            static thread_local const u32 sym_has_embed = static_name("__has_embed");
             if (program_files && t.kind == Tok::Ident && t.sym == sym_has_embed && in[i + 1].kind == Tok::LParen) {
                 end_trial();
                 i += 2;
@@ -2964,7 +2964,7 @@ struct Preprocessor {
         if (strict_directives) fatal(open, "unterminated conditional directive (no matching #endif)");
     }
     bool skip_group(SrcLoc open, bool to_endif = false) {
-        static const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
+        static thread_local const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
                          s_ifndef = static_name("ifndef"), s_endif = static_name("endif"),
                          s_else = static_name("else"), s_elif = static_name("elif"),
                          s_elifdef = static_name("elifdef"), s_elifndef = static_name("elifndef");
@@ -3092,6 +3092,7 @@ struct Preprocessor {
             fatal(loc, "cannot #embed '{}': not a regular file", path);
         else if (found && S_ISCHR(st.st_mode) && limit < 0)
             fatal(loc, "cannot #embed the device '{}' without limit(N)", path);
+        if (found && !S_ISREG(st.st_mode)) pipeline_input(false);
         if (FILE* f = found ? std::fopen(path.c_str(), "rb") : nullptr) {
             char buf[65536];
             usize want = limit >= 0 && (!S_ISREG(st.st_mode) || !Track::on()) ? usize(limit) : ~usize{0};
@@ -3140,7 +3141,7 @@ struct Preprocessor {
     }
 
     static bool has_query(u32 sym) {
-        static const u32 queries[] = {static_name("__has_include"), static_name("__has_include_next"),
+        static thread_local const u32 queries[] = {static_name("__has_include"), static_name("__has_include_next"),
             static_name("__has_c_attribute"), static_name("__has_cpp_attribute"),
             static_name("__has_builtin"), static_name("__has_attribute"),
             static_name("__has_feature"), static_name("__has_extension"), static_name("__has_embed"),
@@ -3258,7 +3259,7 @@ struct Preprocessor {
     }
     bool pp_message_pragma() {
         usize at = i;
-        static const u32 sym_gcc = static_name("GCC"), sym_message = static_name("message"),
+        static thread_local const u32 sym_gcc = static_name("GCC"), sym_message = static_name("message"),
                          sym_warning = static_name("warning"), sym_error = static_name("error");
         bool gcc = in[i].sym == sym_gcc && !in[i + 1].line_start && in[i + 1].kind == Tok::Ident;
         u32 what = in[gcc ? i + 1 : i].sym;
@@ -3368,7 +3369,7 @@ struct Preprocessor {
             i = body_end;
             for (usize k = 1; k < m.body.size(); ++k) m.body[k].space = gap_before(m.body, k);
             if (strict_directives && m.function_like) {
-                static const u32 sym_asm = static_name("__ASSEMBLER__");
+                static thread_local const u32 sym_asm = static_name("__ASSEMBLER__");
                 for (usize k = 0; k < m.body.size(); ++k) {
                     if (m.body[k].kind != Tok::Hash) continue;
                     if (hash_hash_at(m.body, k)) ++k;
@@ -3380,7 +3381,7 @@ struct Preprocessor {
             }
             if (strict_directives && m.body.size() > 1) {
                 usize last = m.body.size() - 2, hh = hash_hash_at(m.body, 0) ? 0 : hash_hash_at(m.body, last) ? last : ~usize{0};
-                static const u32 sym_asm = static_name("__ASSEMBLER__");
+                static thread_local const u32 sym_asm = static_name("__ASSEMBLER__");
                 if (hh != ~usize{0} && !macros.find(sym_asm))
                     warning(Warn::InvalidPaste, m.body[hh].loc(), "'##' cannot appear at either end of a macro expansion");
             }
@@ -3390,11 +3391,11 @@ struct Preprocessor {
                         t.sym = name_sym(t);
                         t.kind = Tok::Ident;
                     }
-            static const u32 exc_coro_syms[] = {S_throw, S_try,
+            static thread_local const u32 exc_coro_syms[] = {S_throw, S_try,
                                                 static_name("co_await"), static_name("co_yield"),
                                                 static_name("co_return"), S_contract_assert,
                                                 S_pre, S_post};
-            static const u64 exc_coro_bits = [] {
+            static thread_local const u64 exc_coro_bits = [] {
                 u64 b = 0;
                 for (u32 w : exc_coro_syms) b |= u64{1} << (w & 63);
                 return b;
@@ -3424,7 +3425,7 @@ struct Preprocessor {
                 if (share) note_define(name);
                 unit_change(name);
                 macros.erase(name);
-                static const u32 own_strerror_r = interner().intern("strerror_r");
+                static thread_local const u32 own_strerror_r = interner().intern("strerror_r");
                 if (name == own_strerror_r) c_strerror_r();
                 log_change(name);
             }
@@ -3471,7 +3472,7 @@ struct Preprocessor {
         } else if (d == "pragma" && !at_line_end() && in[i].kind == Tok::Ident && pp_message_pragma()) {
             skip_line();
         } else if (d == "pragma") {
-            static const u32 sym_once = static_name("once");
+            static thread_local const u32 sym_once = static_name("once");
             if (program_files && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_once)
                 once[program_files->id[cur_file]] = 1;
             auto pragma_operator = [&](Token t, String text) {
@@ -3489,7 +3490,7 @@ struct Preprocessor {
                 t.kind = Tok::RParen;
                 dst->push_back(t);
             };
-            static const u32 sym_gcc = static_name("GCC"), sym_unroll = static_name("unroll");
+            static thread_local const u32 sym_gcc = static_name("GCC"), sym_unroll = static_name("unroll");
             if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "pack") {
                 String text;
                 for (; !at_line_end(); ++i) text += spell(in[i]);
@@ -3660,7 +3661,7 @@ struct Preprocessor {
                       need);
             }
         }
-        static const u32 sym_strict = static_name("__STRICT_ANSI__");
+        static thread_local const u32 sym_strict = static_name("__STRICT_ANSI__");
         const bool va_absent = m.variadic && args.size() < m.params.size()
             && !(m.params.size() == 1 && macros.contains(sym_strict));
         bool va_lead_space = false;
@@ -4145,7 +4146,7 @@ struct Preprocessor {
     }
     template <class Seq>
     [[gnu::noinline]] bool expand_builtin(const Token& t, const Seq& seq, usize& k, Macro*& it) {
-        static const u32 sym_ndebug = static_name("NDEBUG");
+        static thread_local const u32 sym_ndebug = static_name("NDEBUG");
         if (t.sym == builtin_syms[BPragma] && t.kind == Tok::Ident) [[unlikely]] {
             it = nullptr;
             return pragma_push_pop(seq, k);
@@ -4238,7 +4239,7 @@ struct Preprocessor {
                 const LineState* st = line_states.empty() ? nullptr : line_state(file);
                 name = st && !st->name.empty() ? st->name : !file.empty() ? file : df && *df ? String(df) : "input.c";
             } else {
-                for (const auto& [first, unit] : trial ? trial_base : unit_base_files)
+                for (const auto& [first, unit] : trial || piped ? trial_base : unit_base_files)
                     if (first <= at) name = unit;
                 if (name.empty()) name = df && *df ? String(df) : "input.c";
             }
@@ -4643,12 +4644,13 @@ struct Preprocessor {
             if (read_at.size() <= f) read_at.resize(f + 1, 0);
             read_at[f] = base;
         }
-        static const u32 sym_support = static_name("__ftl_support");
+        static thread_local const u32 sym_support = static_name("__ftl_support");
         bool support = false;
         for (usize k = 0; k < s.n; ++k) {
             Token& t = const_cast<Token&>(s.p[k]);
             t.line += base - from;
             if (t.kind == Tok::Ident && t.sym == sym_support) support = !support;
+            if (support && piped) [[unlikely]] pipe_stop("plugin support text");
             if (t.kind == Tok::StrLit) {
                 String text = lx.strings[t.str];
                 SrcLoc at = support && share ? SrcLoc{~0u, t.str} : t.loc();
@@ -4737,6 +4739,10 @@ struct Preprocessor {
         line_states.clear(), open_ifs.clear();
         if (trial) {
             trial_base.assign(1, {program_files->next_line, u.base});
+        } else if (piped) {
+            trial_base.push_back({program_files->next_line, u.base});
+            program_files->unit_lines.push_back(program_files->next_line);
+            diag_set_unit_lines(&program_files->unit_lines);
         } else {
             unit_base_files.push_back({program_files->next_line, u.base});
             program_files->unit_lines.push_back(program_files->next_line);
@@ -4769,7 +4775,7 @@ struct Preprocessor {
         end_unit();
         if (share) note_unit_reads();
         if (++unit_at == program_files->units.size()) return false;
-        static const u32 sym_tu_end = static_name("__ftl_tu_end");
+        static thread_local const u32 sym_tu_end = static_name("__ftl_tu_end");
         Token end = in[i];
         end.kind = Tok::Ident, end.sym = sym_tu_end, end.line_start = true, end.space = false;
         dst->push_back(end);
@@ -4785,7 +4791,7 @@ struct Preprocessor {
     }
     u32 guard_of(u32 f) {
         if (guards[f] != ~u32{0}) return guards[f];
-        static const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
+        static thread_local const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
                          s_ifndef = static_name("ifndef"), s_endif = static_name("endif"),
                          s_else = static_name("else"), s_elif = static_name("elif"),
                          s_elifdef = static_name("elifdef"), s_elifndef = static_name("elifndef");
@@ -4827,12 +4833,15 @@ struct Preprocessor {
         i32 f = program_files->late(program_files->resolver, cur_file, name, angle, next);
         if (f != ProgramFiles::Builtin) return include_file(loc, f);
         Vec<Token>& v = late_builtin.emplace_back();
-        ProgramFiles* was = exchange(lex_options.files, nullptr);
+        // The raw lexer is to take this for a library header's include, which it does when it has no program
+        // files (lex_files: the pipeline's helper thread has its own, and must not touch the other thread's).
+        ProgramFiles*& files = lex_files_slot();
+        ProgramFiles* was = exchange(files, nullptr);
         String text = "#include <" + name + ">\n";
         RawLexer rl(text.data(), text.data() + text.size(), lx, v);
         rl.line = loc.line;
         rl.run();
-        lex_options.files = was;
+        files = was;
         frames.push_back({in, i, cur_file, open_ifs.size(), std::move(own)});
         in = TokenSpan(v), i = 0;
     }
@@ -4875,6 +4884,27 @@ struct Preprocessor {
         do {
             if (kw_macros || !run_tokens<false>()) run_tokens<true>();
         } while (pop_file());
+    }
+    // The pipelined front end (front/pipeline.cpp) runs the units one call at a time on its helper thread:
+    // what run() does, cut where a unit ends. After the call the output ends with the unit's end mark, or with
+    // the end of file after the last unit, and the next unit has not begun. True: that was the last unit.
+    bool run_piped_unit() {
+        if (!exchange(piped_begun, false)) begin_unit();
+        run_files();
+        end_unit();
+        if (share) note_unit_reads();
+        if (assert_off_named) pipe_stop("a bare 'assert' under NDEBUG");
+        if (++unit_at == program_files->units.size()) {
+            if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
+            marks = nullptr;
+            dst->push_back(in[i]);
+            return true;
+        }
+        static thread_local const u32 sym_tu_end = static_name("__ftl_tu_end");
+        Token end = in[i];
+        end.kind = Tok::Ident, end.sym = sym_tu_end, end.line_start = true, end.space = false;
+        dst->push_back(end);
+        return false;
     }
     void run() {
         if (apart) return run_units_apart();
@@ -5198,6 +5228,7 @@ struct Preprocessor {
     bool lib_cxx = false;
     bool assert_off_named = false;
     bool tail_space = false;
+    bool piped = false, piped_begun = true;
     bool space_next = false;
     struct SavedBuiltin {
         bool had = false;
@@ -5412,7 +5443,7 @@ struct Preprocessor {
         }
     }
     void note_tests(usize j, bool def_only, bool ifndef = false) {
-        static const u32 s_define = static_name("define"), s_endif = static_name("endif");
+        static thread_local const u32 s_define = static_name("define"), s_endif = static_name("endif");
         if (ifndef && in[j].kind == Tok::Ident && value_of(in[j].sym) == "\x01" && in[j + 1].kind == Tok::Hash
             && in[j + 1].line_start && name_sym(in[j + 2]) == s_define && in[j + 3].kind == Tok::Ident
             && in[j + 3].sym == in[j].sym && in[j + 4].kind != Tok::LParen) {
@@ -5481,7 +5512,7 @@ struct Preprocessor {
         u32 id = program_files->id[file];
         if (pragma_once.size() <= id) pragma_once.resize(program_files->id_file.size(), 0);
         if (!pragma_once[id]) {
-            static const u32 s_pragma = static_name("pragma"), s_once = static_name("once");
+            static thread_local const u32 s_pragma = static_name("pragma"), s_once = static_name("once");
             TokenSpan s = file_span(file);
             pragma_once[id] = 1;
             for (usize k = 0; k + 2 < s.size(); ++k)
@@ -5508,7 +5539,7 @@ struct Preprocessor {
         return file_state[id];
     }
     u8 token_state(TokenSpan s, bool* internal = nullptr) {
-        static const u32 s_define = interner().intern("define");
+        static thread_local const u32 s_define = interner().intern("define");
         UnorderedMap<u32, u8> here;
         bool unnamed = false;
         Vec<u8> braces;
@@ -5614,7 +5645,7 @@ struct Preprocessor {
         return true;
     }
     u32 unit_out_line() const {
-        static const u32 mark = static_name("__ftl_support");
+        static thread_local const u32 mark = static_name("__ftl_support");
         auto is_mark = [&](usize k) { return (*dst)[k].kind == Tok::Ident && (*dst)[k].sym == mark; };
         usize k = dst->size();
         while (k > unit_out_from) {

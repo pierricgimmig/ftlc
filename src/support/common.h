@@ -15,6 +15,7 @@
 
 #include "support/containers.h"
 #include "support/format.h"
+#include "support/pipeline.h"
 #include "targets.h"
 
 using std::erase_if;         using std::exchange;         using std::max;
@@ -379,6 +380,7 @@ class Interner {
     }
     [[gnu::noinline]] u32 add(StringView s, u64 h) {
         if (trial_names) [[unlikely]] return add_trial(s, h);
+        if (room_) [[unlikely]] return add_in_room(s, h);
         char* copy = static_cast<char*>(arena().alloc(s.size() + 1, 1));
         std::memcpy(copy, s.data(), s.size());
         copy[s.size()] = 0;
@@ -397,6 +399,7 @@ class Interner {
 #if defined(FTL_CHECKED) || defined(_GLIBCXX_ASSERTIONS)
         check_id(id);
 #endif
+        if (own_only_ && id - nbase_ >= names_.size()) [[unlikely]] pipe_stop("a name of the parsing thread");
         return names_.data()[id - nbase_];
     }
     [[gnu::noinline]] void check_id(u32 id) const {
@@ -406,7 +409,12 @@ class Interner {
         std::fprintf(stderr, "internal: name id %u past the interner's %u names\n", id, size());
         std::abort();
     }
-    i64 find(StringView s) const { return find_in_layers(s, hash_call(s)); }
+    i64 find(StringView s) const {
+        u64 h = hash_call(s);
+        i64 id = find_in_layers(s, h);
+        if (id < 0 && misses_) [[unlikely]] misses_->insert(h);
+        return id;
+    }
     StringView base_name(u32 id) const {
         u32 b = load_u32(base_starts_ + 4 * usize(id));
         return StringView(base_blob_ + b, load_u32(base_starts_ + 4 * usize(id) + 4) - b);
@@ -427,7 +435,11 @@ class Interner {
         }
     }
     void prefetch_slot(u64 h) const { __builtin_prefetch(slots_.data() + (h & (slots_.size() - 1))); }
-    i64 find_hashed(StringView s, u64 h) const { return find_in_layers(s, h); }
+    i64 find_hashed(StringView s, u64 h) const {
+        i64 id = find_in_layers(s, h);
+        if (id < 0 && misses_) [[unlikely]] misses_->insert(h);
+        return id;
+    }
     const Vec<u64>& slots() const { return slots_; }
     void spread(usize k) { while (slots_.size() < k * names_.size()) grow(); }
     void set_base(StringView blob, const char* starts, const char* slots, u32 nsym, u32 nslots) {
@@ -445,6 +457,40 @@ class Interner {
     u32 add_trial(StringView s, u64 h);
     bool in_base(u32 id) const { return id < nbase_ || !nbase_; }
 
+    // The pipelined front end (front/pipeline.cpp). The helper thread that preprocesses has a copy of the
+    // interner taken before the parser makes its first name. Each of its stages numbers its new names in a
+    // room of its own: the ids are in the order one thread would have given them, with gaps between.
+    struct Room {
+        u32 next = 0, end = 0;
+        bool full = false;
+    };
+    u32 open_room(u32 n) {
+        u32 first = size();
+        names_.resize(names_.size() + n);
+        hashes_.resize(hashes_.size() + n);
+        while (names_.size() * 2 > slots_.size()) grow();
+        return first;
+    }
+    // New names go to room `r`; a name found in [later, later_end) was made by a stage that one thread would
+    // have run after this one, so this thread's numbering is no longer that thread's: it stops.
+    void use_room(Room* r, u32 later = 0, u32 later_end = 0) {
+        room_ = r, later_from_ = later - nbase_, later_n_ = later_end - later;
+    }
+    void own_names_only() { own_only_ = true; }
+    [[noreturn, gnu::noinline, gnu::cold]] static void later_name() { pipe_stop("a name that a later stage made first"); }
+    u32 add_in_room(StringView s, u64 h);
+    u64 hash_of(u32 id) const { return hashes_[id - nbase_]; }
+    bool named(u32 id) const { return id < nbase_ || (id - nbase_ < names_.size() && names_[id - nbase_].data()); }
+    // The parsing thread takes a name the helper made. False: the name is already here under another id, or
+    // was looked for and not found, so this run no longer matches the sequential one.
+    bool adopt(u32 id, StringView s, u64 h) {
+        if (find_in_layers(s, h) >= 0 || (misses_ && misses_->contains(h))) return false;
+        names_[id - nbase_] = s, hashes_[id - nbase_] = h;
+        insert_slot(h, id - nbase_);
+        return true;
+    }
+    void note_misses(UnorderedSet<u64>* m) { misses_ = m; }
+
    private:
     static constexpr u64 tag_bits = ~u64{0} << 32;
     i64 find_in_layers(StringView s, u64 h) const {
@@ -458,8 +504,10 @@ class Interner {
         for (usize i = h & mask;; i = (i + 1) & mask) {
             u64 v = slots_[i];
             if (!v) return -1;
-            if ((v ^ h) >> 32 == 0 && same_name(names_[u32(v) - 1], s))
+            if ((v ^ h) >> 32 == 0 && same_name(names_[u32(v) - 1], s)) {
+                if (u32(v) - 1 - later_from_ < later_n_) [[unlikely]] later_name();
                 return nbase_ + u32(v) - 1;
+            }
         }
     }
     void insert_slot(u64 h, u32 id) {
@@ -470,19 +518,27 @@ class Interner {
     }
     void grow() {
         slots_.assign(slots_.size() * 2, 0);
-        for (u32 id = 0; id < names_.size(); ++id) insert_slot(hashes_[id], id);
+        for (u32 id = 0; id < names_.size(); ++id)
+            if (names_[id].data()) [[likely]] insert_slot(hashes_[id], id);
     }
     static constexpr char no_slots[8] = {};
     const char *base_blob_ = nullptr, *base_starts_ = nullptr, *base_slots_ = no_slots;
     u32 nbase_ = 0;
+    u32 later_from_ = 0;
     usize base_mask_ = 0;
     Vec<u64> slots_;
     Vec<StringView> names_;
     Vec<u64> hashes_;
+    Room* room_ = nullptr;
+    UnorderedSet<u64>* misses_ = nullptr;
+    u32 later_n_ = 0;
+    bool own_only_ = false;
 };
 
 extern Interner global_interner;
-inline Interner& interner() { return global_interner; }
+// Every thread names through the one interner, except the pipeline's helper thread, which has its own.
+extern thread_local Interner* thread_interner;
+inline Interner& interner() { return *thread_interner; }
 inline u32 static_name(StringView s) {
     if (trial_names && interner().find(s) < 0) [[unlikely]] {
         std::fprintf(stderr, "internal: units_apart does not list \"%.*s\"\n", int(s.size()), s.data());

@@ -20,6 +20,7 @@
 #include "front/parse_exprs.cpp"
 #include "front/parse_init.cpp"
 #include "front/parser.cpp"
+#include "front/pipeline.cpp"
 #include "front/parse_decls.cpp"
 #include "front/parse_stmts.cpp"
 #include "front/sema_overload.cpp"
