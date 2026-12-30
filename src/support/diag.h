@@ -135,6 +135,16 @@ void diag_set_cxx_std(int year);
 [[nodiscard]] int diag_cxx_std();
 [[nodiscard]] StringView diag_source_all();
 void diag_pragma(SrcLoc at, StringView text, u32 rank = ~u32{0});
+struct PipePragma {
+    SrcLoc at;
+    String text;
+    u32 rank;
+};
+extern thread_local Vec<PipePragma>* pipe_pragmas;
+void* pipe_diag_state_copy();
+void pipe_use_diag_state(void* copy, const Vec<LineMapEntry>* map);
+// Has this run written a diagnostic, or counted one?
+bool diag_any_written();
 bool diag_pragma_ignores(Warn w, SrcLoc loc);
 bool diag_pragma_errors(Warn w, SrcLoc loc);
 void diag_set_unit_lines(const Vec<u32>* firsts);
@@ -142,6 +152,8 @@ bool diag_set_werror(const char* name, bool on);
 void diag_set_no_warnings(bool on);
 void diag_set_all_warnings(bool on);
 void diag_drain_held();
+// Something went to the standard error or output by another way than a diagnostic.
+void diag_wrote();
 [[nodiscard]] bool diag_no_warnings();
 extern bool diag_all_candidates, diag_lib_frames;
 

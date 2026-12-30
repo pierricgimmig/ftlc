@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #if defined(__linux__)
+#include <spawn.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
 #endif
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -224,7 +226,9 @@ static void catch_worker_fatal(F&& fn) {
     worker_fatal_jmp = nullptr;
 }
 void run_on_workers(usize extra, const Function<void()>& job) {
-    if (in_job) return job();
+    // The pool takes one job at a time, from one thread, and what a worker reports it reports as itself. While
+    // the front end is pipelined (front/pipeline.cpp) its two threads run their loops themselves.
+    if (in_job || pipe_role != PipeNone) return job();
     Pool& p = pool();
     bool everyone;
     {
@@ -585,6 +589,212 @@ int run_with_large_stack(usize bytes, int (*fn)(void*), void* arg) {
 }
 
 Interner global_interner;
+thread_local Interner* thread_interner = &global_interner;
+u32 Interner::add_in_room(StringView s, u64 h) {
+    Room& r = *room_;
+    if (r.next == r.end) {
+        r.full = true;
+        pipe_stop("a room of names is full");
+    }
+    char* copy = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!copy) fatal("out of memory");
+    std::memcpy(copy, s.data(), s.size());
+    copy[s.size()] = 0;
+    u32 id = r.next++ - nbase_;
+    names_[id] = StringView(copy, s.size());
+    hashes_[id] = h;
+    insert_slot(h, id);
+    return nbase_ + id;
+}
+
+thread_local int pipe_role = PipeNone;
+thread_local jmp_buf* pipe_helper_jmp = nullptr;
+namespace {
+std::atomic<const char*> pipe_why{nullptr};
+char** pipe_argv = nullptr;
+i64 pipe_pid = 0, pipe_writes = -1, pipe_log_writes = 0;
+// What pipeline_restart starts, and with what environment: made by pipeline_can_restart, so that starting
+// again allocates nothing and changes nothing another thread may be reading.
+const char* pipe_self = nullptr;
+Vec<char*> pipe_env;
+constexpr int probe_exit = 77;
+// The write calls this process has made so far, as the kernel counts them, or -1 where it does not say.
+i64 write_calls() {
+#if defined(__linux__)
+    int fd = open("/proc/self/io", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char text[512];
+    isize n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    text[n] = 0;
+    const char* at = std::strstr(text, "syscw:");
+    return at ? i64(std::strtoll(at + 6, nullptr, 10)) : -1;
+#else
+    return -1;
+#endif
+}
+}
+const char* pipe_stopped() { return pipe_why.load(std::memory_order_acquire); }
+void pipeline_remember_args(char** argv) {
+    // A run that reads its source from the standard input cannot be started again.
+    for (char** a = argv; *a; ++a)
+        if (std::strcmp(*a, "-") == 0) return;
+    pipe_argv = argv;
+#if defined(__linux__)
+    pipe_pid = getpid();
+#endif
+    // Under an emulator that was told what this program is (FTLC_PIPELINE_SELF, for tests under valgrind) the
+    // emulator writes its own reports as this process: the count says nothing about the compiler there.
+    const char* self = std::getenv("FTLC_PIPELINE_SELF");
+    pipe_writes = self && *self ? -1 : write_calls();
+}
+bool pipeline_wanted() {
+#if defined(__linux__)
+    static const bool on = [] {
+        const char* v = std::getenv("FTLC_PIPELINE");
+        return !(v && v[0] == '0' && !v[1]) && pipe_argv;
+    }();
+    return on && jobs() > 1;
+#else
+    return false;
+#endif
+}
+void pipeline_probe() {
+#if defined(__linux__)
+    if (const char* v = std::getenv("FTLC_PIPELINE_PROBE"); v && std::atoll(v) == i64(getppid())) _exit(probe_exit);
+#endif
+}
+bool pipeline_can_restart() {
+#if defined(__linux__)
+    static const bool can = [] {
+        static char link[4096];
+        const char* self = std::getenv("FTLC_PIPELINE_SELF");
+        if (!self || !*self) {
+            // Without the kernel's count of this process's writes (pipeline_unwritten) nothing says that the
+            // first start has left no trace.
+            if (pipe_writes < 0) return false;
+            isize n = readlink("/proc/self/exe", link, sizeof link - 1);
+            if (n <= 0) return false;
+            link[n] = 0;
+            struct stat a {}, b {};
+            if (stat("/proc/self/exe", &a) != 0 || stat(link, &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino)
+                return false;
+            self = "/proc/self/exe";
+        }
+        // The environment of the compiler started again: this one's, with the pipeline off.
+        static char off[] = "FTLC_PIPELINE=0";
+        static char probe[48];
+        for (char** e = environ; *e; ++e)
+            if (std::strncmp(*e, "FTLC_PIPELINE=", 14) != 0) pipe_env.push_back(*e);
+        pipe_env.push_back(off);
+        pipe_env.push_back(nullptr);
+        // May this program be started from itself here? A child that leaves at once says so.
+        Vec<char*> env(pipe_env.begin(), pipe_env.end() - 1);
+        std::snprintf(probe, sizeof probe, "FTLC_PIPELINE_PROBE=%lld", static_cast<long long>(getpid()));
+        env.push_back(probe);
+        env.push_back(nullptr);
+        char* av[] = {pipe_argv[0], nullptr};
+        pid_t child = 0;
+        const i64 before = write_calls();
+        if (posix_spawn(&child, self, nullptr, nullptr, av, env.data()) != 0) return false;
+        int ws = 0;
+        while (waitpid(child, &ws, 0) < 0)
+            if (errno != EINTR) return false;
+        // The kernel adds what a child wrote to its parent's count when the child is waited for. The child
+        // writes nothing, but an emulator that runs it may.
+        if (const i64 after = write_calls(); pipe_writes >= 0 && before >= 0 && after >= 0) pipe_writes += after - before;
+        if (!WIFEXITED(ws) || WEXITSTATUS(ws) != probe_exit) return false;
+        pipe_self = self;
+        return true;
+    }();
+    return can;
+#else
+    return false;
+#endif
+}
+// Starting again must leave no trace of the first start: true while this is the process the command started
+// (not a child the driver forked for one source) and it has written nothing, to any file, since.
+bool pipeline_unwritten() {
+#if defined(__linux__)
+    if (getpid() != pipe_pid) return false;
+#endif
+    return pipe_writes < 0 || write_calls() == pipe_writes + pipe_log_writes;
+}
+namespace {
+std::atomic<bool> pipe_input_once{false};
+}
+void pipeline_before_open(const char* path) {
+    if (pipe_role == PipeNone) return;
+    struct stat st {};
+    if (stat(path, &st) == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+        pipe_stop("an input that can be read only once");
+}
+void pipeline_input(bool again) {
+    if (again) return;
+    if (pipe_role != PipeNone) pipe_stop("an input that can be read only once");
+    pipe_input_once.store(true, std::memory_order_relaxed);
+}
+bool pipeline_inputs_again() { return !pipe_input_once.load(std::memory_order_relaxed); }
+bool pipeline_memory_limited() {
+#if defined(__linux__)
+    for (int what : {RLIMIT_AS, RLIMIT_DATA}) {
+        rlimit rl{};
+        if (getrlimit(what, &rl) != 0 || rl.rlim_cur != RLIM_INFINITY) return true;
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+static const char* pipeline_log_file() {
+    static const char* to = std::getenv("FTLC_PIPELINE_LOG");
+    return to && *to ? to : nullptr;
+}
+bool pipeline_logs() { return pipeline_log_file() != nullptr; }
+void pipeline_log(const char* fmt, ...) {
+    const char* to = pipeline_log_file();
+    if (!to) return;
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(line, sizeof line - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    n = std::min(n, int(sizeof line) - 2);
+    line[n++] = '\n';
+    int fd = open(to, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    ++pipe_log_writes;
+    if (write(fd, line, usize(n)) < 0) {}
+    close(fd);
+}
+void (*pipe_whole)(const char* why) = nullptr;
+void pipe_checked(const char* why) {
+    if (pipe_role == PipeHelper) pipe_stop(why);
+    if (pipe_role == PipeParser && pipe_whole) return pipe_whole(why);
+    pipeline_restart(why);
+}
+void pipe_stop(const char* why) {
+    if (pipe_role == PipeHelper) {
+        const char* none = nullptr;
+        pipe_why.compare_exchange_strong(none, why);
+        longjmp(*pipe_helper_jmp, 1);
+    }
+    pipeline_restart(why);
+}
+void pipeline_restart(const char* why) {
+    if (!pipeline_unwritten()) pipeline_log("written before the restart: %s", why);
+    pipeline_log("restart: %s", why);
+    // (No flush: what this run has not written yet, the next run writes.)
+#if defined(__linux__)
+    if (pipe_self) execve(pipe_self, pipe_argv, pipe_env.data());
+#endif
+    std::fprintf(stderr, "ftlc: internal compiler error: the compile could not be started again (%s)\n",
+                 std::strerror(errno));
+    _exit(4);
+}
+
 thread_local jmp_buf* trial_jmp = nullptr;
 thread_local TrialNames* trial_names = nullptr;
 u32 Interner::add_trial(StringView s, u64 h) {
@@ -638,6 +848,7 @@ bool read_fd(int fd, String& out, bool any_kind) {
     struct stat st = {};
     bool ok = ::fstat(fd, &st) == 0 && (any_kind || S_ISREG(st.st_mode)) && !S_ISDIR(st.st_mode);
     if (!ok && st.st_mode) errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+    if (ok && !S_ISREG(st.st_mode)) pipeline_input(false);
     out.clear();
     if (ok)
         out.resize_and_overwrite(S_ISREG(st.st_mode) ? usize(st.st_size) + 1 : 0, [](char*, usize m) { return m; });

@@ -2157,6 +2157,12 @@ bool Parser::restrict_param(const Type* pt, u32 name, u32 dflt) const {
 }
 
 void Parser::rare_param(Var* v, const Type* pt, u32 name, u32 dflt) {
+    // The pipelined front end, before the whole program is in: a later unit may still set the lexer's
+    // restrict_forms. That matters to this parameter only if restrict_param() says something else than the
+    // plain rule just did; then the parser first takes the whole program, and has the flag (program_whole).
+    if (pipe_ask_ != SIZE_MAX && !(param_rare_ & param_restrict_forms) && name
+        && restrict_param(pt, name, dflt) != v->restrict_ptr)
+        pipeline_finish(lx_, "a restrict parameter");
     if ((param_rare_ & param_restrict_forms) && name) v->restrict_ptr = restrict_param(pt, name, dflt);
     if (u32 extent = param_rare_ & ~param_restrict_forms) prog_.param_extents[v] = extent;
     param_rare_ &= param_restrict_forms;

@@ -608,47 +608,24 @@ void Parser::member_access_hint(Expr* e, SrcLoc loc, bool arrow) {
 }
 
 u8 Parser::scan_std_usings() {
-    usize end = min(prog_end_, toks_.size());
-    auto mark = [&](u32 sym) {
+    pipe_check("a scan of the whole program");
+    return Ftl::scan_std_usings(toks_.data(), user_start_, min(prog_end_, toks_.size()), [&](u32 sym) {
         if (std_names_.size() <= sym) std_names_.resize(sym + 1, 0);
         std_names_[sym] = 1;
-    };
-    const Token* const at = toks_.data();
-    for (usize k = user_start_; k < end; ++k) {
-        while (k < end && at[k].kind != Tok::KwNamespace && at[k].kind != Tok::KwUsing) ++k;
-        if (k >= end) break;
-        if (toks_[k].kind == Tok::KwNamespace) {
-            usize n = k + 1 < end && toks_[k + 1].kind == Tok::ColonColon ? k + 2 : k + 1;
-            if (n >= end || toks_[n].kind != Tok::Ident || toks_[n].sym != S_std) continue;
-            if (n + 1 >= end || toks_[n + 1].kind != Tok::LBrace) return 1;
-            for (usize i = n + 2, depth = 1; i < end && depth; ++i) {
-                if (opens(toks_[i].kind)) ++depth;
-                else if (closes(toks_[i].kind)) --depth;
-                else if (depth == 1 && toks_[i].kind == Tok::Ident) mark(toks_[i].sym);
-            }
-            continue;
-        }
-        bool from_std = false, alias = false;
-        u32 last = 0;
-        for (usize i = k + 1, depth = 0; i < end; ++i) {
-            Tok t = toks_[i].kind;
-            if (opens(t)) ++depth;
-            if (closes(t) && depth) --depth;
-            if (depth) continue;
-            if (t == Tok::Ident) {
-                if (toks_[i].sym == S_std && i + 1 < end && toks_[i + 1].kind == Tok::ColonColon) from_std = true;
-                last = toks_[i].sym;
-            } else if (t == Tok::Assign || t == Tok::KwNamespace) {
-                alias = true;
-            } else if (t == Tok::Comma || t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace) {
-                if (from_std && !alias && last) mark(last);
-                from_std = alias = false;
-                last = 0;
-                if (t != Tok::Comma) break;
-            }
-        }
-    }
-    return 2;
+    });
+}
+
+// The pipelined front end, when the whole program is in: the names of std that were taken from the raw tokens
+// (pipeline_std_usings) must be the ones the scan finds, for every name that check_std_prefix looks at.
+void Parser::std_usings_whole() {
+    Vec<u32> hint, real;
+    const u8 state = pipeline_std_usings_whole(lx_, hint, real);
+    if (!state) return;
+    Vec<u32> differ;
+    std::set_symmetric_difference(hint.begin(), hint.end(), real.begin(), real.end(), std::back_inserter(differ));
+    if (state == 2)
+        for (u32 s : differ)
+            if (std_header_of(interner().name(s))) pipeline_restart("a later unit takes a name out of std");
 }
 
 void Parser::check_std_prefix(usize at) {
@@ -660,7 +637,18 @@ void Parser::check_std_prefix(usize at) {
     if (std_names_.size() <= t.sym) std_names_.resize(t.sym + 1, 0);
     if (!std_names_[t.sym]) std_names_[t.sym] = std_header_of(interner().name(t.sym)) ? 2 : 1;
     if (std_names_[t.sym] == 1) return;
-    if (std_prefix_state_ == 0) std_prefix_state_ = scan_std_usings();
+    if (std_prefix_state_ == 0) {
+        if (pipe_ask_ != SIZE_MAX) [[unlikely]] {
+            Vec<u32> marks;
+            std_prefix_state_ = pipeline_std_usings(lx_, marks);
+            for (u32 sym : marks) {
+                if (std_names_.size() <= sym) std_names_.resize(sym + 1, 0);
+                std_names_[sym] = 1;
+            }
+        } else {
+            std_prefix_state_ = scan_std_usings();
+        }
+    }
     if (std_prefix_state_ == 1 || std_names_[t.sym] == 1) return;
     for (Type* c : {cur_class_, body_class_, fn_ ? fn_->cls : nullptr})
         if (c && c->is_struct() && c->sd && c->sd->spec_of && c->sd->spec_of->runtime) return;

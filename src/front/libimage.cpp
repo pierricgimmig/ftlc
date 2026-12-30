@@ -2361,7 +2361,7 @@ struct Filter {
         for (u32 a : always) want_in(a & by_runtime, a & ~by_runtime);
         return true;
     }
-    void mark(const Token* t, usize n) {
+    void mark(const Token* t, usize n, u32 syms_end = 0) {
         usize first = f.work.size();
         if (lx.unit_syms.empty()) {
             const u32 nsym = f.nsym;
@@ -2424,8 +2424,9 @@ struct Filter {
                 if (!w.empty()) want_name(w);
         }
         for (usize i = first; i < f.work.size(); ++i) builtin(f.work[i]);
-        for (u32 s = max(f.nsym, f.syms_seen); s < interner().size(); ++s) builtin(s);
-        f.syms_seen = interner().size();
+        if (!syms_end) syms_end = interner().size();
+        for (u32 s = max(f.nsym, f.syms_seen); s < syms_end; ++s) builtin(s);
+        f.syms_seen = syms_end;
     }
     void load_marked_records() {
         while (!f.work.empty()) {
@@ -2587,17 +2588,43 @@ struct Filter {
 
 }
 
-usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs) {
-    LibraryLoad& f = *static_cast<LibraryLoad*>(load);
-    if (sym >= f.nsym || (f.need[sym] & 1) || !each_record(f, sym, [](u32, u32) { return true; })) return 0;
-    Vec<u32> fresh;
+Vec<LibraryAsk>* library_asks = nullptr;
+
+// The records that asking for `sym` loads, in order.
+static void demand_records_of(LibraryLoad& f, u32 sym, LexResult& lx, Vec<u32>& fresh) {
+    if (sym >= f.nsym || (f.need[sym] & 1) || !each_record(f, sym, [](u32, u32) { return true; })) return;
     Filter flt{f, lx, &fresh};
     flt.want(sym);
     flt.load_marked_records();
     while (flt.settle_conds()) {}
+    sort(fresh);
+}
+
+static void demand_keys_of(const LibraryLoad& f, Vec<u32>& out) {
+    const u8* need = f.need.data();
+    for (u32 k : f.demand)
+        if (!(need[k] & 1)) out.push_back(k);
+}
+
+bool library_asks_same(LibraryLoad& f, LexResult& lx, const Vec<LibraryAsk>& asks) {
+    Vec<u32> got;
+    for (const LibraryAsk& a : asks) {
+        got.clear();
+        if (a.keys) demand_keys_of(f, got);
+        else demand_records_of(f, a.sym, lx, got);
+        if (got != a.got) return false;
+    }
+    return true;
+}
+
+usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs) {
+    LibraryLoad& f = *static_cast<LibraryLoad*>(load);
+    Vec<u32> fresh;
+    demand_records_of(f, sym, lx, fresh);
+    if (library_asks) [[unlikely]] library_asks->push_back({sym, false, fresh});
+    if (fresh.empty()) return 0;
     Vec<Token> out;
     bool ok = true;
-    sort(fresh);
     Vec<u32> mine;
     for (usize pi = 0, at = 0; pi < f.parts.size() && at < fresh.size() && ok; ++pi) {
         const LibraryLoad::Seg& g = f.segs[pi];
@@ -2642,10 +2669,10 @@ bool library_left_out(const void* load, u32 sym) {
 void library_demand_keys(void* load, Vec<u32>& out) {
 
     LibraryLoad& f = *static_cast<LibraryLoad*>(load);
-    const u8* need = f.need.data();
+    const usize from = out.size();
     out.reserve(out.size() + f.demand.size());
-    for (u32 k : f.demand)
-        if (!(need[k] & 1)) out.push_back(k);
+    demand_keys_of(f, out);
+    if (library_asks) [[unlikely]] library_asks->push_back({0, true, Vec<u32>(out.begin() + isize(from), out.end())});
 }
 
 usize library_mark_demand_keys(void* load, Vec<u8>& pend, usize size) {
@@ -2657,6 +2684,11 @@ usize library_mark_demand_keys(void* load, Vec<u8>& pend, usize size) {
     usize open = 0;
     for (u32 k : f.demand)
         if (!(need[k] & 1)) open += !p[k], p[k] |= 2;
+    if (library_asks) [[unlikely]] {
+        LibraryAsk& a = library_asks->emplace_back();
+        a.keys = true;
+        demand_keys_of(f, a.got);
+    }
     return open;
 }
 
@@ -2723,6 +2755,17 @@ usize reload_library_for_pasted_names(LibraryLoad& load, LexResult& lx) {
     out.insert(out.end(), lx.tokens.begin() + f.user_start, lx.tokens.end());
     lx.tokens.swap(out);
     return f.user_start = user_start;
+}
+
+bool library_marks_pasted(LibraryLoad& f, LexResult& lx, const Token* user, usize n, u32 syms_end) {
+    Filter flt{f, lx};
+    usize before = f.nloaded;
+    mark_in_place(f, false);
+    flt.mark(user, n, syms_end);
+    lx.unit_syms.clear();
+    flt.load_to_fixpoint();
+    mark_in_place(f, true);
+    return f.nloaded == before;
 }
 
 }

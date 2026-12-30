@@ -3,6 +3,7 @@
 
 #pragma once
 #include "front/preprocess.cpp"
+#include "front/pipeline.h"
 
 namespace Ftl {
 
@@ -106,25 +107,43 @@ static bool plain_int_literal(StringView sp, Token& t) {
     return true;
 }
 
+// What one pass over a program's tokens keeps from one unit to the next. The pipelined front end finishes
+// the units one call at a time (the tokens from `base` on are one unit, its end mark last) and hands the same
+// FinishCarry to every call.
+struct FinishCarry {
+    UnorderedMap<u32, Pair<u32, u32>> relexed;
+    Vec<Token> relexed_toks;
+    Vec<Pair<u8, String>> pack_stack;
+    const ProgramFiles* files = nullptr;
+    usize shift = 0;
+    u32 merged_str = ~u32{0};
+    u8 pack = 0;
+    bool pack_unit_ended = false;
+};
+
 static void finish_tokens(
-    Vec<Token>& toks, LexResult& out, usize base, bool check_bad, const Pair<const u32*, usize>* marks = nullptr
+    Vec<Token>& toks, LexResult& out, usize base, bool check_bad, const Pair<const u32*, usize>* marks = nullptr,
+    FinishCarry* carry = nullptr
 ) {
-    static const u32 sym_pragma = static_name("_Pragma");
+    static thread_local const u32 sym_pragma = static_name("_Pragma");
     usize w = base, r = base;
     bool spill = false;
     Vec<Token> res;
-    UnorderedMap<u32, Pair<u32, u32>> relexed;
-    Vec<Token> relexed_toks;
+    FinishCarry own_carry;
+    FinishCarry& kept = carry ? *carry : own_carry;
+    UnorderedMap<u32, Pair<u32, u32>>& relexed = kept.relexed;
+    Vec<Token>& relexed_toks = kept.relexed_toks;
     const Token* bad = nullptr;
     Token bad_tok{};
-    u32 merged_str = ~u32{0};
-    u8 pack = 0;
-    Vec<Pair<u8, String>> pack_stack;
-    bool pack_unit_ended = false;
-    static const u32 sym_tu_end = static_name("__ftl_tu_end");
+    u32& merged_str = kept.merged_str;
+    u8& pack = kept.pack;
+    Vec<Pair<u8, String>>& pack_stack = kept.pack_stack;
+    bool& pack_unit_ended = kept.pack_unit_ended;
+    static thread_local const u32 sym_tu_end = static_name("__ftl_tu_end");
     auto read_rank = [&](usize at) {
-        const ProgramFiles* pf = lex_options.files;
+        const ProgramFiles* pf = kept.files ? kept.files : lex_options.files;
         if (!pf || pf->out_at.empty()) return ~u32{0};
+        at += kept.shift;
         return u32(std::upper_bound(pf->out_at.begin(), pf->out_at.end(), at) - pf->out_at.begin() - 1);
     };
     Vec<String> target_stack;
@@ -697,7 +716,7 @@ namespace Ftl {
 String spell_token(const LexResult& lx, const Token& t) { return spell_text(lx, t); }
 
 bool exc_library_word(u32 sym) {
-    static const auto syms = [] {
+    static thread_local const auto syms = [] {
         Pair<Array<u32, exc_unit_word_count - exc_cxx_words>, Array<u64, 16>> r{};
         usize k = 0;
         each_exc_unit_word(exc_unit_word_count, [&](StringView w) {
@@ -721,7 +740,7 @@ String macro_definitions(LexResult& lx) {
         if (n != "keyword macros") ms.push_back({n, &m});
     }
     sort(ms, [](const auto& a, const auto& b) { return a.first < b.first; });
-    static const u32 sym_va = static_name("__VA_ARGS__");
+    static thread_local const u32 sym_va = static_name("__VA_ARGS__");
     String out;
     for (const auto& [name, m] : ms) {
         out += "#define ";
@@ -827,6 +846,8 @@ static bool splice_text(StringView src, String& out) {
     return true;
 }
 
+bool (*pipeline_start)(LexResult&, TokenSpan, Vec<Token>&, Vec<TokenBytes>&, usize, bool) = nullptr;
+
 void lex(StringView src, LexResult& out, bool lazy_bodies,
          void (*before_output)(void*, const Token*, usize, LexResult&), void* hook_arg) {
     bool keep_raw = src.data() == diag_source_all().data()
@@ -892,7 +913,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
     bool has_directives = !out.includes.empty() || lex_options.unit_langs;
-    static const u32 sym_line = static_name("__LINE__");
+    static thread_local const u32 sym_line = static_name("__LINE__");
     for (usize k = 0; k < in.size() && !has_directives; ++k) {
         const Token& t = in[k];
         has_directives =
@@ -939,6 +960,8 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     std::unique_ptr<u32, FreeMarks> marks;
     Pair<const u32*, usize> marked{};
     bool have_marks = false;
+    if (has_directives && !lazy_bodies && pipeline_start && pipeline_start(out, in, raw, store, n_strings, keep_raw))
+        return;
     if (has_directives) {
         auto lexed_strings = u32(out.strings.size());
         Preprocessor pp(in, out.tokens, out);

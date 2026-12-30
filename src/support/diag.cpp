@@ -32,9 +32,14 @@ DiagState global_diag_state = [] {
     for (int i = 0; i < warn_count; ++i) s.enabled[i] = warn_groups[i] & WDefault;
     return s;
 }();
-DiagState& diag_state() { return global_diag_state; }
+// The pipeline's helper thread has a copy of its own: what it reads is what was set before it started, and
+// nothing it writes reaches the parsing thread. (A diagnostic there stops the pipelined run.)
+thread_local DiagState* thread_diag_state = &global_diag_state;
+DiagState& diag_state() { return *thread_diag_state; }
 
 void enqueue_rendered(String text, int tag, SrcLoc loc);
+extern thread_local const Vec<LineMapEntry>* thread_line_map;
+static bool any_written = false;
 
 struct Expansion {
     SrcLoc begin, end;
@@ -162,6 +167,8 @@ void report(bool is_error, const char* flag, SrcLoc loc, String msg, int tag = -
 String* stderr_copy = nullptr;
 
 void put_stderr(StringView t) {
+    pipe_check("text for stderr");
+    any_written = true;
     std::fwrite(t.data(), 1, t.size(), stderr);
     if (stderr_copy) stderr_copy->append(t);
 }
@@ -249,6 +256,7 @@ void drain_at_signal() {
 }
 
 void enqueue_rendered(String text, int tag, SrcLoc loc) {
+    pipe_check("a diagnostic");
     DiagState& d = diag_state();
     if (!d.atexit_set) d.atexit_set = true, std::atexit(drain_at_exit), drain_at_signal();
     DiagState::Out o;
@@ -616,6 +624,7 @@ u32 diag_foreign_file(const String& file, const Vec<String>& texts) {
     return first;
 }
 void diag_report_line(const char* text) {
+    pipe_check("a report");
     end_trial();
     DiagState& d = diag_state();
     if (d.warn_none || d.format == DiagFormat::Json) return;
@@ -657,13 +666,26 @@ void diag_summary() {
     d.printed = 0;
 }
 
+void* pipe_diag_state_copy() { return new DiagState(global_diag_state); }
+void pipe_use_diag_state(void* copy, const Vec<LineMapEntry>* map) {
+    thread_diag_state = static_cast<DiagState*>(copy);
+    thread_line_map = map;
+}
+void diag_wrote() { any_written = true; }
+bool diag_any_written() {
+    const DiagState& d = diag_state();
+    return any_written || d.errors || d.warnings || d.printed || !d.out.empty() || d.holding;
+}
+
 void diag_finish() {
+    pipe_check("the end of the run");
     diag_summary();
     diag_fix_finish();
     std::exit(diag_state().errors ? 1 : 0);
 }
 
 static void error_text(SrcLoc loc, const Message& m) {
+    pipe_check("an error");
     end_trial();
     String msg = m.text();
     if (int c = error_at(loc)) return suppress_follow_on(c);
@@ -682,6 +704,7 @@ static void warning_text(Warn w, SrcLoc loc, const Message& m) {
         d.pend = Pending{};
         return;
     }
+    pipe_check("a warning");
     bool as_error = level == PragmaError || (level == PragmaNone && warning_is_error(warn_name(int(w))));
     String msg = m.text();
     const char* file;
@@ -741,6 +764,7 @@ void report_worker_fatal() {
 }
 
 [[noreturn]] static void internal_error(StringView what) {
+    pipe_check("an internal error");
     diag_drain_held();
     std::fprintf(stderr,
                  "ftlc: internal compiler error: %.*s\nThis is a bug in FTLC. Report it: https://rysana.com/ftlc/issues\n",
@@ -754,6 +778,7 @@ void report_worker_fatal() {
 }
 
 [[noreturn]] static void fatal_text(SrcLoc loc, String msg) {
+    pipe_check("a fatal error");
     end_trial();
     if (worker_fatal_jmp) worker_fatal(&loc, msg.c_str());
     if (msg.starts_with("internal: ")) internal_error(StringView(msg).substr(10));
@@ -791,6 +816,7 @@ void diag_report(Diagnostic g) {
     end_trial();
     u8 pragma = is_error ? PragmaNone : pragma_level(g.flag, g.loc);
     if (pragma == PragmaIgnored) return;
+    pipe_check("a diagnostic");
     if (is_error) {
         if (int c = error_at(g.loc)) return suppress_follow_on(c);
         count_error(g.loc);
@@ -809,6 +835,7 @@ void diag_report(Diagnostic g) {
 }
 
 [[noreturn]] static void fatal_text(String msg) {
+    pipe_check("a fatal error");
     end_trial();
     if (worker_fatal_jmp) worker_fatal(nullptr, msg.c_str());
     if (msg.starts_with("internal: ")) internal_error(StringView(msg).substr(10));
